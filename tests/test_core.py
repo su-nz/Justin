@@ -770,3 +770,77 @@ def test_reporter_uploads_snapshot_only_while_active(tmp_path, monkeypatch):
     assert kw["headers"]["Content-Type"] == "image/jpeg"
     g.snapshot_until = 0                     # 5 分鐘到 → 自動停
     assert rep.post_snapshot() is False
+
+
+# ----------------------------------------------------------------------------- #11 L1：背景相減（--backend roi）
+def _roi_setup(tmp_path):
+    np = pytest.importorskip("numpy")
+    cfg, act, g = _policy_gate(tmp_path)
+    det = gate.RoiDetector(cfg, warmup=1)
+    bg = np.full((240, 320, 3), 90, np.uint8)
+
+    def put(x0, y0, x1, y1):
+        f = bg.copy()
+        f[int(y0 * 240):int(y1 * 240), int(x0 * 320):int(x1 * 320)] = 200
+        return f
+
+    assert det.detect_frame(bg) == []  # 第一幀當背景
+    return np, cfg, act, g, det, bg, put
+
+
+def test_roi_reports_slot_item_and_ground_litter_but_not_noise(tmp_path):
+    np, cfg, act, g, det, bg, put = _roi_setup(tmp_path)
+    noise = (bg + np.random.default_rng(0).integers(-10, 11, bg.shape)).astype(np.uint8)
+    assert det.detect_frame(noise) == []
+
+    dets = det.detect_frame(put(.45, .1, .52, .22))   # 杯子大小
+    assert {d[0] for d in dets} == {"cup", "hand"}
+    box = dets[0][2]
+    assert gate.inside(box, cfg.slot_roi) == 1 and gate.area_ratio(box, cfg.slot_roi) < cfg.max_item_area
+
+    dets = det.detect_frame(put(.1, .6, .3, .8))      # 地上的垃圾
+    assert dets and all(d[0] == "litter" and gate.inside(d[2], cfg.ground_roi) == 1 for d in dets)
+
+
+def test_roi_gate_opens_for_small_rejects_big_and_never_closes_on_item(tmp_path):
+    np, cfg, act, g, det, bg, put = _roi_setup(tmp_path)
+    cup, bag = put(.45, .1, .52, .22), put(.36, .06, .64, .34)
+
+    for t in range(2):
+        g.step(det.detect_frame(cup), t)
+    assert act.is_open
+    for t in range(2, 20):                            # 東西還在投入口：超過 open_s 也不關（防夾）
+        g.step(det.detect_frame(cup), t)
+    assert act.is_open
+    for t in range(20, 26):
+        g.step(det.detect_frame(bg), t)
+    assert not act.is_open
+
+    for t in range(30, 33):                           # 垃圾袋大小：不開、拒收、回報
+        g.step(det.detect_frame(bag), t)
+    assert not act.is_open and g.up.q.get_nowait()["type"] == "bag_rejected"
+
+    for t in range(40, 42):                           # 門開著時伸進大東西（可能是手）：拒收但不夾
+        g.step(det.detect_frame(cup), t)
+    for t in range(42, 50):
+        g.step(det.detect_frame(bag), t)
+    assert act.is_open and act.last_reject_ts is not None
+    for t in range(50, 56):
+        g.step(det.detect_frame(bg), t)
+    assert not act.is_open
+
+
+def test_roi_ground_waste_within_two_minutes_and_follows_light(tmp_path):
+    np, cfg, act, g, det, bg, put = _roi_setup(tmp_path)
+    litter = put(.1, .6, .3, .8)
+    for t in range(121):                              # 每秒一幀，地面每 60 秒檢查一次，連續 2 次才報
+        g.step(det.detect_frame(litter), t)
+    assert g.up.q.get_nowait()["type"] == "ground_waste"
+    assert det.detect_frame(bg) == []                 # 拿走後沒有殘影：放著的垃圾沒被學進背景
+
+    sun = bg.copy()
+    for _ in range(40):                               # 陽光慢慢照到桶邊地面（半個畫面）：背景跟著更新，不會誤報
+        sun[120:] += 1
+        assert det.detect_frame(sun) == []
+    assert det.detect_frame(np.full_like(bg, 220)) == []   # 突然開燈：重新取背景
+    assert det.detect_frame(np.full_like(bg, 220)) == []

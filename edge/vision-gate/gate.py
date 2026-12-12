@@ -10,6 +10,7 @@
 偵測後端：
   --backend imx500  實機（Pi + AI Camera），模型為 Ultralytics 匯出的 IMX500 套件（.rpk）
   --backend onnx    USB 攝影機 + ONNX Runtime（Pi 5 / 筆電開發用）
+  --backend roi     USB 攝影機 + 背景相減，不用模型，只看物體大小（#11 L1，Pi 4 CPU 負擔小）
   --backend mock    讀 JSON 情境檔，不需硬體，用來測閘門邏輯
 """
 from __future__ import annotations
@@ -238,6 +239,81 @@ class OnnxDetector:
             x0, y0, bw, bh = rects[i]
             name = self.labels[int(cls[i])]
             out.append((self.remap(name) if self.remap else name, float(sc[i]), (x0, y0, x0 + bw, y0 + bh)))
+        return out
+
+
+class RoiDetector:
+    """#11 L1：背景相減，不用模型、不用訓練，只看「投入口有沒有東西、多大」和「地上有沒有東西」。
+
+    啟動後前幾幀當背景（投入口和地面要淨空），之後只更新沒有東西的地方，跟上慢慢變化的光線，
+    放著的垃圾不會被學進背景。輸出跟模型一樣的 (標籤, 信心度, 框)，Gate.step 不用改：
+    - 投入口：前景範圍 → ("cup", 1, 框)，太大由 max_item_area 判成拒收。同一框另報 ("hand", 1, 框)：
+      L1 分不出手和東西，投入口有東西就不關門（防夾）；分辨手留給 #12 的分類器。
+    - 地面：每個有前景的格子 → ("litter", 1, 格子)，交給既有的覆蓋率規則送 ground_waste。
+    """
+
+    def __init__(self, cfg: Cfg, cam_index=None, thr=30.0, learn=0.05, scale=4, cell=8, cell_frac=0.3,
+                 warmup=10, reset_frac=0.6):
+        self.cfg, self.thr, self.learn, self.scale = cfg, thr, learn, scale
+        self.cell, self.cell_frac, self.warmup, self.reset_frac = cell, cell_frac, warmup, reset_frac
+        self.bg, self.n, self.slot_peak = None, 0, 0.0
+        self.last_frame = None
+        self.from_file = isinstance(cam_index, str) and Path(cam_index).is_file()  # 錄好的影片：播完就結束
+        if cam_index is not None:
+            import cv2
+            cv2.setNumThreads(1)
+            self.cap = cv2.VideoCapture(cam_index)
+            if not self.cap.isOpened():
+                raise SystemExit(f"打不開攝影機 {cam_index!r}：用 v4l2-ctl --list-devices 確認編號，再用 --camera 指定")
+
+    def detect(self):
+        ok, frame = self.cap.read()
+        if not ok:
+            return None if self.from_file else FRAME_UNAVAILABLE
+        self.last_frame = frame
+        return self.detect_frame(frame)
+
+    def detect_frame(self, frame) -> list:
+        import numpy as np
+        s = self.scale
+        g = np.asarray(frame, dtype=np.float32)
+        if g.ndim == 3:
+            g = g.mean(axis=2)
+        h, w = g.shape[0] // s * s, g.shape[1] // s * s
+        g = g[:h, :w].reshape(h // s, s, w // s, s).mean(axis=(1, 3))  # 縮小同時平均，壓掉雜訊也比較快
+        self.n += 1
+        if self.bg is None or self.n <= self.warmup:  # 等鏡頭自動曝光穩定，最後一幀當背景
+            self.bg = g
+            return []
+        fg = np.abs(g - self.bg) > self.thr
+        if fg.mean() > self.reset_frac:  # 大半個畫面都變了：開關燈、曝光跳動或鏡頭被碰到，重拍背景
+            log.info("畫面大幅變化（%.0f%%），重新取背景", fg.mean() * 100)
+            self.bg = g
+            return []
+        self.bg[~fg] += self.learn * (g[~fg] - self.bg[~fg])
+
+        dets = []
+        cells = self._cells(fg, self.cfg.slot_roi)
+        if cells:
+            box = (min(c[0] for c in cells), min(c[1] for c in cells),
+                   max(c[2] for c in cells), max(c[3] for c in cells))
+            dets += [("cup", 1.0, box), ("hand", 1.0, box)]
+            self.slot_peak = max(self.slot_peak, area_ratio(box, self.cfg.slot_roi))
+        elif self.slot_peak:  # 印出這次投入的最大面積比，用來調 --max-item-area 和記錄 20 次測試
+            log.info("投入口物體離開，最大面積比 %.2f（> %.2f 會拒收）", self.slot_peak, self.cfg.max_item_area)
+            self.slot_peak = 0.0
+        return dets + [("litter", 1.0, c) for c in self._cells(fg, self.cfg.ground_roi)]
+
+    def _cells(self, fg, roi) -> list:
+        """ROI 切成 cell×cell 的格子（縮小後的像素），前景佔 cell_frac 以上的格子回傳正規化框。"""
+        H, W = fg.shape
+        x0, y0, x1, y1 = round(roi[0] * W), round(roi[1] * H), round(roi[2] * W), round(roi[3] * H)
+        out = []
+        for y in range(y0, y1, self.cell):
+            for x in range(x0, x1, self.cell):
+                ye, xe = min(y + self.cell, y1), min(x + self.cell, x1)
+                if fg[y:ye, x:xe].mean() >= self.cell_frac:
+                    out.append((x / W, y / H, xe / W, ye / H))
         return out
 
 
@@ -753,11 +829,11 @@ def lower_priority() -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backend", choices=["imx500", "onnx", "mock"], default="imx500")
+    ap.add_argument("--backend", choices=["imx500", "onnx", "roi", "mock"], default="imx500")
     ap.add_argument("--model", default="/opt/smartbin/models/network.rpk")
     ap.add_argument("--scenario", help="mock 情境檔")
     ap.add_argument("--camera", type=camera_source, default=camera_source(os.environ.get("GATE_CAMERA", "0")),
-                    help="onnx 用的攝影機：編號（0 → /dev/video0）或裝置路徑；預設讀環境變數 GATE_CAMERA，沒有就是 0")
+                    help="onnx／roi 用的攝影機：編號（0 → /dev/video0）或裝置路徑；預設讀環境變數 GATE_CAMERA，沒有就是 0")
     ap.add_argument("--fps", type=float, default=5)
     ap.add_argument("--dry", action="store_true", help="不驅動 GPIO")
     ap.add_argument("--drive", action="store_true",
@@ -771,6 +847,10 @@ def main(argv=None):
     ap.add_argument("--labels", choices=["smartbin", "coco"], default="smartbin",
                     help="onnx 模型的類別：smartbin＝自訓 8 類；coco＝預訓練 80 類，對應到閘門類別（#11）")
     ap.add_argument("--imgsz", type=int, help="onnx 輸入尺寸，預設讀模型本身的設定")
+    ap.add_argument("--roi-thr", type=float, default=30,
+                    help="roi 背景相減的亮度差門檻（0–255）：沒東西也一直有前景就調高，東西抓不到就調低")
+    ap.add_argument("--max-item-area", type=float,
+                    help="物體佔投入口面積比超過就拒收（預設 0.35），依鏡頭高度和投入口大小調")
     a = ap.parse_args(argv)
     for name in ("open_angle", "close_angle"):
         v = getattr(a, name)
@@ -784,6 +864,8 @@ def main(argv=None):
     if a.close_angle is not None:
         cfg.servo_close_angle = a.close_angle
     cfg.servo_hold = a.servo_hold
+    if a.max_item_area is not None:
+        cfg.max_item_area = a.max_item_area
     if a.backend == "mock":
         det = MockDetector(a.scenario)
     elif a.backend == "onnx":
@@ -791,6 +873,8 @@ def main(argv=None):
             det = OnnxDetector(a.model, COCO_NAMES, cfg.conf, cam_index=a.camera, imgsz=a.imgsz, remap=coco_to_gate)
         else:
             det = OnnxDetector(a.model, cfg.labels, cfg.conf, cam_index=a.camera, imgsz=a.imgsz)
+    elif a.backend == "roi":
+        det = RoiDetector(cfg, cam_index=a.camera, thr=a.roi_thr)
     else:
         det = IMX500Detector(a.model, cfg.labels, cfg.conf)
 

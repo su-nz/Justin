@@ -159,7 +159,19 @@ GATE_MODEL=~/yolo11n.onnx edge/vision-gate/run-gate.sh --open-angle 90 --close-a
 ```
 `GATE_MODE_FILE` 預設 `/tmp/smartbin-gate-mode`，重開機回到劇本模式。秤重歸零只在程式執行期間有效，要長期保留請把回報的 `HX711_OFFSET` 寫回 `node.env`。
 
-**Demo L1（免訓練，#11）**：Pi 4 + USB 攝影機，直接用 COCO 預訓練的 YOLO11n。杯子、瓶子照常開閘；人（手）在投入口就不關閘；手提袋、背包、行李箱當垃圾袋拒收；其他物體不開閘，太大一樣拒收。
+**Demo L1：尺寸偵測（#11，12/8 決定先用這個）**：`--backend roi` 用背景相減，不用模型、不用訓練，只看投入口有沒有東西、東西多大，以及地上有沒有東西，Pi 4 CPU 負擔最小。
+- 啟動後前 10 幀當背景，**投入口和地面要先淨空**；之後只更新沒東西的地方，跟上慢慢變化的光線，放著的垃圾不會被學進背景。大半個畫面突然改變（開關燈、鏡頭被碰到）會自動重新取背景。
+- 投入口有東西 → 開門；佔投入口面積比超過 `--max-item-area`（預設 0.35）→ 拒收並回報 `bag_rejected`。分不出手和東西，所以投入口有東西時一律不關門（防夾），分辨手留給 #12。
+- 地上有東西 → 交給既有的覆蓋率規則，約 2 分鐘回報 `ground_waste`。
+- 每次投入結束會印「最大面積比」，用來調 `--max-item-area` 和記錄 20 次測試；沒放東西也一直判成有東西就調高 `--roi-thr`（預設 30），東西抓不到就調低。`Cfg.slot_roi`、`ground_roi` 要對準實際畫面。
+```bash
+pip install opencv-python-headless                                              # Pi 上（numpy 會一起裝）
+python edge/vision-gate/gate.py --backend roi --camera 0 --offline              # Pi 4 + USB 攝影機
+python edge/vision-gate/gate.py --backend roi --camera 0 --dry --offline        # 筆電內建鏡頭試跑，不碰 GPIO
+python edge/vision-gate/gate.py --backend roi --camera test.mp4 --dry --offline # 錄好的影片，播完自動結束
+```
+
+**L1 對照組：COCO YOLO11n（#11）**：尺寸偵測達不到驗收條件時，拿來比 FPS 與正確率。Pi 4 + USB 攝影機，直接用 COCO 預訓練的 YOLO11n。杯子、瓶子照常開閘；人（手）在投入口就不關閘；手提袋、背包、行李箱當垃圾袋拒收；其他物體不開閘，太大一樣拒收。
 ```bash
 pip install ultralytics                                     # 只有匯出時需要，Pi 上不用裝
 yolo export model=yolo11n.pt format=onnx imgsz=320          # 產生 yolo11n.onnx（權重不進 repo）
