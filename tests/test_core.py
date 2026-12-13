@@ -743,7 +743,7 @@ def test_gate_snapshot_command_needs_camera_mode_and_expires(tmp_path, monkeypat
     posted = []
     monkeypatch.setattr(gate, "encode_snapshot", lambda *a: posted.append(1) or b"x")
     g.detector = SimpleNamespace(last_frame=object())
-    assert gate.StatusReporter(cfg, g).post_snapshot() is False and posted == []
+    assert gate.SnapshotSender(cfg, g).post_snapshot() is False and posted == []
 
 
 def test_encode_snapshot_is_small_jpeg():
@@ -761,7 +761,7 @@ def test_reporter_uploads_snapshot_only_while_active(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "encode_snapshot", lambda *a: b"\xff\xd8jpg")
     sent = []
     monkeypatch.setattr(httpx, "post", lambda url, **kw: sent.append((url, kw)) or SimpleNamespace(status_code=204))
-    rep = gate.StatusReporter(cfg, g)
+    rep = gate.SnapshotSender(cfg, g)
     assert rep.post_snapshot() is False and not sent
     g.handle_command("snapshot", {"on": True}, 0)
     assert rep.post_snapshot() is True
@@ -770,3 +770,37 @@ def test_reporter_uploads_snapshot_only_while_active(tmp_path, monkeypatch):
     assert kw["headers"]["Content-Type"] == "image/jpeg"
     g.snapshot_until = 0                     # 5 分鐘到 → 自動停
     assert rep.post_snapshot() is False
+
+
+def test_snapshot_sender_skips_repeated_frames_and_reports_settings(tmp_path, monkeypatch):
+    import httpx
+    cfg, act, g = _policy_gate(tmp_path)
+    det = SimpleNamespace(last_frame=object(), frame_no=1)
+    g.mode, g.detector = "onnx", det
+    monkeypatch.setattr(gate, "encode_snapshot", lambda *a: b"\xff\xd8jpg")
+    sent = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: sent.append(url) or SimpleNamespace(status_code=204))
+    snd = gate.SnapshotSender(cfg, g)
+    g.handle_command("snapshot", {"on": True}, 0)
+    assert snd.post_snapshot() is True
+    assert snd.post_snapshot() is False and len(sent) == 1        # 相機還沒有新畫面 → 不重傳
+    det.frame_no = 2
+    assert snd.post_snapshot() is True and len(sent) == 2
+    st = g.snapshot()["snapshot"]
+    assert st["active"] and st["fps"] == cfg.snapshot_fps
+
+
+def test_snapshot_settings_from_env(monkeypatch):
+    monkeypatch.setenv("GATE_SNAPSHOT_FPS", "oops")
+    assert gate._envf("GATE_SNAPSHOT_FPS", 3.0) == 3.0           # 寫錯用預設值，不能讓閘門起不來
+    monkeypatch.setenv("GATE_SNAPSHOT_FPS", "5")
+    assert gate._envf("GATE_SNAPSHOT_FPS", 3.0) == 5.0
+    assert gate.Cfg().snapshot_width >= 320
+
+
+def test_encode_snapshot_reencodes_busy_frames_under_limit():
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    frame = (np.random.rand(480, 640, 3) * 255).astype("uint8")   # 雜訊畫面 JPEG 很大
+    jpg = gate.encode_snapshot(frame, 480, 90)
+    assert jpg is None or (jpg[:2] == b"\xff\xd8" and len(jpg) <= gate.SNAPSHOT_LIMIT)
