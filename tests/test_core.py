@@ -964,3 +964,57 @@ def test_onnx_detector_reopens_camera_after_repeated_failures():
     assert opened == ["/dev/v4l/by-id/cam", "/dev/v4l/by-id/cam"] and det.cap.good
     det.sess = SimpleNamespace(run=lambda *a, **k: None)
     assert det.cap.read()[0] is True and det.fails == gate.OnnxDetector.REOPEN_AFTER
+
+
+HAND_IN_SLOT = ("hand", 0.85, (0.4, 0.05, 0.75, 0.4))
+
+
+def test_item_conf_lets_low_confidence_bottle_open(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    weak_bottle = [HAND_IN_SLOT, ("bottle", 0.3, (0.45, 0.1, 0.52, 0.25))]
+    g.step(weak_bottle, 0); g.step(weak_bottle, 0.5)
+    assert not act.is_open                                   # 預設 item_conf = conf = 0.5
+    cfg.item_conf = 0.25
+    g.step(weak_bottle, 1); g.step(weak_bottle, 1.5)
+    assert act.is_open and g.reason == "開門：看到瓶子"
+    assert gate.detect_conf(cfg) == 0.25 and gate.item_threshold(cfg) == 0.25
+    weak_other = [("other", 0.3, (0.45, 0.1, 0.52, 0.25))]   # 其他類別仍用 conf，不會被放寬
+    assert gate.item_threshold(cfg) < 0.3 < cfg.conf and "other" not in cfg.small
+
+
+def test_hand_open_fallback_opens_after_dwell_and_respects_lock(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    cfg.hand_open_s = 1.5
+    hand = [HAND_IN_SLOT]
+    g.step(hand, 0); g.step(hand, 1.0)
+    assert not act.is_open                                   # 還沒停夠久
+    g.step(hand, 1.6)
+    assert act.is_open and g.reason == "開門：投入口有手，正在投入"
+    g.step([], 10)                                           # 手離開、時間到 → 關
+    assert not act.is_open
+    # 有過大物品 → 不靠手保底開門
+    big = [HAND_IN_SLOT, ("garbage_bag", 0.9, (0.36, 0.06, 0.64, 0.34))]
+    g.step(big, 20); g.step(big, 22)
+    assert not act.is_open
+    # 桶滿鎖定 → 只提示一次，不開
+    g.step([], 30)
+    g.bin_full = True
+    rejects = []
+    act.reject = lambda: rejects.append(1)
+    for t in (40, 41, 42, 43, 44):
+        g.step(hand, t)
+    assert not act.is_open and len(rejects) == 1
+
+
+def test_hand_open_disabled_by_default(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    assert cfg.hand_open_s == 0 and cfg.item_conf is None
+    for t in range(6):
+        g.step([HAND_IN_SLOT], t)
+    assert not act.is_open
+
+
+def test_coco_maps_common_trash():
+    assert gate.coco_to_gate("banana") == "food" and gate.coco_to_gate("bowl") == "lunchbox"
+    assert gate.coco_to_gate("book") == "paper" and gate.coco_to_gate("microwave") == "other"
+    assert "food" in gate.Cfg().small

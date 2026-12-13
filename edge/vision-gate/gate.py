@@ -92,7 +92,7 @@ class Cfg:
     bin_id: str = os.environ.get("BIN_ID", "NTNU-01")
     token: str = os.environ.get("DEVICE_TOKEN", "")
     labels: tuple = ("cup", "bottle", "can", "paper", "lunchbox", "garbage_bag", "hand", "litter")
-    small: tuple = ("cup", "bottle", "can", "paper", "lunchbox")  # 允許投入
+    small: tuple = ("cup", "bottle", "can", "paper", "lunchbox", "food")  # 允許投入
     bag: tuple = ("garbage_bag",)                                 # 一律拒收
     no_close: tuple = ("hand",)                                   # 防夾：有手不關閘
     ground_waste: tuple = ("garbage_bag", "litter", "cup", "bottle", "can", "lunchbox", "paper")
@@ -101,6 +101,10 @@ class Cfg:
     ground_roi: tuple = _ENV_VISION.get("ground_roi", (0.0, 0.45, 1.0, 1.0))
     conf: float = _ENV_VISION.get("conf", 0.5)
     max_item_area: float = _ENV_VISION.get("max_item_area", 0.35)  # 物體佔投入口 ROI 面積比超過 → 視為過大
+    # #76：可投物品另設較低的門檻（手拿著的瓶子 COCO 常只有 0.2–0.45）；手和垃圾袋仍用 conf
+    item_conf: float | None = (lambda v: v if 0 < v <= 1 else None)(_envf("GATE_ITEM_CONF", -1))  # None = 跟 conf 一樣
+    # #76：投入口有手連續這麼多秒就開門（模型認不出手上的東西時的保底）；0 = 關閉
+    hand_open_s: float = max(0.0, _envf("GATE_HAND_OPEN_S", 0))
     confirm_frames: int = 2         # 連續 N 幀一致才動作（Challenge 3：假警報）
     open_s: float = 4.0
     ground_period_s: float = 60.0
@@ -269,9 +273,21 @@ COCO_NAMES = (
 # COCO 類別 → 閘門類別。沒列到的一律 "other"：不會開閘，但體積過大一樣走「太大就拒收」
 COCO_TO_GATE = {
     "cup": "cup", "wine glass": "cup", "bottle": "bottle",
+    "bowl": "lunchbox", "book": "paper",                                      # #76：常見垃圾
+    **{n: "food" for n in ("banana", "apple", "orange", "sandwich", "donut", "cake", "hot dog", "pizza")},
     "person": "hand",                                                         # 有人在投入口就不關閘
     "handbag": "garbage_bag", "backpack": "garbage_bag", "suitcase": "garbage_bag",  # 袋狀物直接拒收
 }
+
+
+def detect_conf(cfg) -> float:
+    """偵測器先用較低的門檻篩，Gate.step 再依類別套 conf／item_conf（#76）。"""
+    return min(cfg.conf, item_threshold(cfg))
+
+
+def item_threshold(cfg) -> float:
+    """可投物品的信心門檻：有設 GATE_ITEM_CONF 就用它，否則跟 conf 一樣。"""
+    return cfg.item_conf if cfg.item_conf is not None else cfg.conf
 
 
 def coco_to_gate(name: str) -> str:
@@ -749,6 +765,8 @@ class Gate:
     def __init__(self, cfg: Cfg, act: Actuators, up: Uploader):
         self.cfg, self.act, self.up = cfg, act, up
         self.small_streak = self.reject_streak = self.ground_streak = 0
+        self.hand_since: float | None = None   # 投入口開始有手的時間（#76 有手保底開門）
+        self.hand_rejected = False
         self.open_until = 0.0
         self.last_reject = self.last_ground = -1e9
         self.next_ground = 0.0
@@ -781,7 +799,7 @@ class Gate:
         self._servo_base = servo_settings(cfg)   # 「恢復預設」回到的值；main 會換成服務參數套用後的值
 
     POLICIES = ("auto", "force_open", "force_lock")
-    LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒",
+    LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒", "food": "食物",
              "garbage_bag": "垃圾袋", "hand": "手／人", "litter": "垃圾", "other": "其他物品"}
 
     def _load_policy(self) -> str:
@@ -1015,12 +1033,14 @@ class Gate:
     def _sync_detector_conf(self) -> None:
         """信心門檻也在偵測器裡篩一次，要一起改。"""
         if self.detector is not None and hasattr(self.detector, "conf"):
-            self.detector.conf = self.cfg.conf
+            self.detector.conf = detect_conf(self.cfg)
 
     def step(self, dets, now):
         c = self.cfg
         # 物體大半在投入口內，或投入口大半被物體蓋住（貼近鏡頭的大袋框會比 ROI 大很多）
-        slot = [d for d in dets if d[1] >= c.conf
+        # 可投物品用 item_conf，其他（手、垃圾袋、不認得的東西）用 conf（#76）
+        item_thr = item_threshold(c)
+        slot = [d for d in dets if d[1] >= (item_thr if d[0] in c.small else c.conf)
                 and (inside(d[2], c.slot_roi) > 0.5 or inside(c.slot_roi, d[2]) > 0.5)]
 
         # 1) 拒收判斷：垃圾袋類別，或任何物體大到超過投入口面積比（手不算，拿著杯子的手本來就大）
@@ -1028,6 +1048,11 @@ class Gate:
                or (d[0] not in c.no_close and area_ratio(d[2], c.slot_roi) > c.max_item_area)]
         small = [d for d in slot if d[0] in c.small and d not in big]
         hand = any(d[0] in c.no_close for d in slot)
+        self.hand_since = (self.hand_since if self.hand_since is not None else now) if hand else None
+        if not hand:
+            self.hand_rejected = False
+        # 有手保底（#76）：手在投入口停夠久、沒有過大物品 → 視為正在投入
+        hand_throw = bool(c.hand_open_s and hand and not big and now - self.hand_since >= c.hand_open_s)
 
         self.reject_streak = self.reject_streak + 1 if big else 0
         self.small_streak = self.small_streak + 1 if small and not big else 0
@@ -1051,10 +1076,11 @@ class Gate:
                 d = max(big, key=lambda x: x[1])
                 self.up.emit("bag_rejected", d[1], {"cls": d[0], "area_ratio": round(area_ratio(d[2], c.slot_roi), 2)})
                 self.last_reject = now
-        elif self.small_streak >= c.confirm_frames:
+        elif self.small_streak >= c.confirm_frames or hand_throw:
             if lock:  # 桶滿／被擋／強制鎖定：小垃圾也不開，市民由地圖 / LINE 導向下一個有空位的桶
-                if self.small_streak == c.confirm_frames:
+                if self.small_streak == c.confirm_frames or (hand_throw and not self.hand_rejected):
                     self.act.reject()
+                self.hand_rejected = self.hand_rejected or hand_throw   # 同一次伸手只提示一次
             else:
                 if not self.act.is_open:
                     self.act.open()
@@ -1092,6 +1118,8 @@ class Gate:
                 return "投入口有手，暫不關門"
             if small:
                 return f"開門：看到{name(small[0])}"
+            if hand and c.hand_open_s:
+                return "開門：投入口有手，正在投入"
             return f"開啟中，{max(0, self.open_until - now):.0f} 秒後關門"
         if small or big:
             return "確認中…"
@@ -1161,9 +1189,9 @@ def main(argv=None):
         det = MockDetector(a.scenario)
     elif a.backend == "onnx":
         if a.labels == "coco":
-            det = OnnxDetector(a.model, COCO_NAMES, cfg.conf, cam_index=a.camera, imgsz=a.imgsz, remap=coco_to_gate)
+            det = OnnxDetector(a.model, COCO_NAMES, detect_conf(cfg), cam_index=a.camera, imgsz=a.imgsz, remap=coco_to_gate)
         else:
-            det = OnnxDetector(a.model, cfg.labels, cfg.conf, cam_index=a.camera, imgsz=a.imgsz)
+            det = OnnxDetector(a.model, cfg.labels, detect_conf(cfg), cam_index=a.camera, imgsz=a.imgsz)
     else:
         det = IMX500Detector(a.model, cfg.labels, cfg.conf)
 
