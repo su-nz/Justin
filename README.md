@@ -122,6 +122,8 @@ journalctl -u smartbin-node -f        # 每輪出現「已上傳」
 ```
 `smartbin` 使用者要能 import `httpx`、`RPLCD`：requirements 用 `sudo pip install --break-system-packages` 裝到系統，或改 `ExecStart` 指到 venv 的 python。
 
+**Demo 機（個人帳號＋repo checkout）**：用 `deploy/pi-demo/install-demo.sh` 一次裝好 `smartbin-node` 和 `smartbin-gate-demo`（#63），步驟見 [deploy/DEMO.md](deploy/DEMO.md)「5. Pi 感測與閘門服務」。
+
 ## 視覺閘門（edge/vision-gate）
 
 攝影機架在桶上方往下看，一個畫面切兩個 ROI：投入口（拒收大袋 / 小垃圾才開閘、有手不關閘）與地面（覆蓋率連續兩次 ≥5% → `ground_waste`）。平常只上傳事件和辨識結果，不上傳影像。
