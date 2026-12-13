@@ -26,6 +26,55 @@ from pathlib import Path
 
 log = logging.getLogger("gate")
 
+# ----------------------------------------------------------------------------- 辨識參數（#68）
+# 投入口／地面範圍與門檻：預設值 < 環境變數 < 調度台存的 GATE_VISION_FILE
+VISION_LIMITS = {"max_item_area": (0.05, 1.0), "conf": (0.1, 0.95)}
+ROI_MIN = 0.02   # 範圍至少 2% 寬高，避免誤點成一條線
+
+
+def parse_roi(value) -> tuple | None:
+    """"x0,y0,x1,y1" 或 4 個數字的清單 → 正規化 tuple；不合法回 None。"""
+    try:
+        parts = value.split(",") if isinstance(value, str) else list(value)
+        x0, y0, x1, y1 = (float(v) for v in parts)
+    except (TypeError, ValueError):
+        return None
+    if not all(0.0 <= v <= 1.0 for v in (x0, y0, x1, y1)) or x1 - x0 < ROI_MIN or y1 - y0 < ROI_MIN:
+        return None
+    return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
+
+
+def clean_vision(d: dict) -> dict:
+    """只留下合法的辨識參數；不合法的鍵直接丟掉（記 log），不要讓閘門起不來。"""
+    out = {}
+    for k in ("slot_roi", "ground_roi"):
+        if k in d:
+            roi = parse_roi(d[k])
+            if roi is None:
+                log.warning("忽略不合法的 %s=%r", k, d[k])
+            else:
+                out[k] = roi
+    for k, (lo, hi) in VISION_LIMITS.items():
+        if k in d:
+            try:
+                v = float(d[k])
+            except (TypeError, ValueError):
+                v = None
+            if v is None or not lo <= v <= hi:
+                log.warning("忽略不合法的 %s=%r（範圍 %s–%s）", k, d[k], lo, hi)
+            else:
+                out[k] = round(v, 3)
+    return out
+
+
+def _env_vision() -> dict:
+    env = {"slot_roi": "GATE_SLOT_ROI", "ground_roi": "GATE_GROUND_ROI",
+           "max_item_area": "GATE_MAX_ITEM_AREA", "conf": "GATE_CONF"}
+    return clean_vision({k: os.environ[e] for k, e in env.items() if os.environ.get(e)})
+
+
+_ENV_VISION = _env_vision()
+
 
 # ----------------------------------------------------------------------------- config
 def _envf(name: str, default: float) -> float:
@@ -47,10 +96,11 @@ class Cfg:
     bag: tuple = ("garbage_bag",)                                 # 一律拒收
     no_close: tuple = ("hand",)                                   # 防夾：有手不關閘
     ground_waste: tuple = ("garbage_bag", "litter", "cup", "bottle", "can", "lunchbox", "paper")
-    slot_roi: tuple = (0.35, 0.05, 0.65, 0.35)    # x0,y0,x1,y1（正規化）
-    ground_roi: tuple = (0.0, 0.45, 1.0, 1.0)
-    conf: float = 0.5
-    max_item_area: float = 0.35     # 物體佔投入口 ROI 面積比超過 → 視為過大
+    # 以下 4 個可以用環境變數或調度台調整（#68）：GATE_SLOT_ROI="x0,y0,x1,y1" 等
+    slot_roi: tuple = _ENV_VISION.get("slot_roi", (0.35, 0.05, 0.65, 0.35))    # x0,y0,x1,y1（正規化）
+    ground_roi: tuple = _ENV_VISION.get("ground_roi", (0.0, 0.45, 1.0, 1.0))
+    conf: float = _ENV_VISION.get("conf", 0.5)
+    max_item_area: float = _ENV_VISION.get("max_item_area", 0.35)  # 物體佔投入口 ROI 面積比超過 → 視為過大
     confirm_frames: int = 2         # 連續 N 幀一致才動作（Challenge 3：假警報）
     open_s: float = 4.0
     ground_period_s: float = 60.0
@@ -88,6 +138,30 @@ class Cfg:
     snapshot_quality: int = int(_envf("GATE_SNAPSHOT_QUALITY", 60))
     manual_open_s: float = 10.0
     mode_file: str = os.environ.get("GATE_MODE_FILE", "/tmp/smartbin-gate-mode")  # run-gate.sh 依此選模式
+    # 調度台調整的辨識參數存這裡，換模式、重開服務都保留（#68）；空字串 = 不存
+    vision_file: str = os.environ.get("GATE_VISION_FILE", os.path.expanduser("~/.config/smartbin/gate-vision.json"))
+
+
+VISION_KEYS = ("slot_roi", "ground_roi", "max_item_area", "conf")
+
+
+def load_vision_file(cfg: Cfg) -> dict:
+    """讀調度台存的辨識參數並套用到 cfg；沒有檔案或壞掉就維持原值。回傳套用的內容。"""
+    if not cfg.vision_file:
+        return {}
+    try:
+        saved = json.loads(Path(cfg.vision_file).read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("辨識參數檔讀不到，用預設值：%s", e)
+        return {}
+    v = clean_vision(saved if isinstance(saved, dict) else {})
+    for k, val in v.items():
+        setattr(cfg, k, val)
+    if v:
+        log.info("套用調度台存的辨識參數：%s", v)
+    return v
 
 
 # ----------------------------------------------------------------------------- geometry
@@ -584,6 +658,7 @@ class Gate:
         self.last_dets: list = []
         self.last_dets_ts: float | None = None
         self.last_action: tuple[str, float] | None = None
+        self.vision_custom = False    # 辨識參數是否來自調度台（#68）
 
     POLICIES = ("auto", "force_open", "force_lock")
     LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒",
@@ -625,7 +700,8 @@ class Gate:
                      "policy": self.policy, "lock": self.lock_reason(), "reason": self.reason,
                      "last_reject_ts": getattr(self.act, "last_reject_ts", None)},
             "detections": {"items": self.last_dets, "ts": self.last_dets_ts,
-                           "slot_roi": list(c.slot_roi), "ground_roi": list(c.ground_roi)},
+                           "slot_roi": list(c.slot_roi), "ground_roi": list(c.ground_roi),
+                           "max_item_area": c.max_item_area, "conf": c.conf, "custom": self.vision_custom},
             "snapshot": {"active": time.time() < self.snapshot_until, "until": self.snapshot_until or None,
                          "fps": self.cfg.snapshot_fps, "rate": self.snapshot_rate,
                          "supported": hasattr(self.detector, "last_frame") or isinstance(self.detector, OnnxDetector)},
@@ -639,7 +715,7 @@ class Gate:
                 c = self.commands.get_nowait()
             except queue.Empty:
                 return
-            if c["cmd"] in ("gate_policy", "gate_mode", "snapshot"):
+            if c["cmd"] in ("gate_policy", "gate_mode", "snapshot", "gate_vision"):
                 ok, result = self.handle_command(c["cmd"], c.get("args") or {}, now)
             else:
                 ok, result = False, "閘門正在重新啟動，請再按一次"
@@ -699,6 +775,8 @@ class Gate:
             else:
                 self.open_until = now  # 回到自動：交給相機判斷，沒看到東西就關
             return True, {"auto": "自動（相機判斷）", "force_open": "強制開啟", "force_lock": "強制鎖定"}[policy]
+        if cmd == "gate_vision":
+            return self.set_vision(args)
         if cmd == "gate_mode":
             mode = args.get("mode")
             if mode not in ("mock", "camera"):
@@ -710,6 +788,47 @@ class Gate:
             self.restart_mode = mode
             return True, f"切換到{'相機即時辨識' if mode == 'camera' else '劇本'}模式，閘門重新啟動中"
         return False, f"閘門不支援指令 {cmd}"
+
+    def set_vision(self, args: dict) -> tuple[bool, str]:
+        """遠端調整投入口／地面範圍與門檻（#68），立刻套用並存檔；reset = 回到環境變數／預設值。"""
+        c = self.cfg
+        if args.get("reset"):
+            base = Cfg()
+            for k in VISION_KEYS:
+                setattr(c, k, getattr(base, k))
+            try:
+                if c.vision_file:
+                    Path(c.vision_file).unlink(missing_ok=True)
+            except OSError as e:
+                log.warning("刪不掉辨識參數檔：%s", e)
+            self.vision_custom = False
+            self._sync_detector_conf()
+            return True, "已恢復預設的投入口範圍與門檻"
+        v = clean_vision({k: args[k] for k in VISION_KEYS if k in args})
+        if not v:
+            return False, "沒有合法的參數"
+        for k, val in v.items():
+            setattr(c, k, val)
+        self.vision_custom = True
+        self._sync_detector_conf()
+        self.small_streak = self.reject_streak = 0     # 範圍變了，重新確認
+        saved = ""
+        if c.vision_file:
+            try:
+                Path(c.vision_file).parent.mkdir(parents=True, exist_ok=True)
+                tmp = f"{c.vision_file}.tmp"
+                Path(tmp).write_text(json.dumps({k: getattr(c, k) for k in VISION_KEYS}))
+                os.replace(tmp, c.vision_file)
+            except OSError as e:
+                log.warning("辨識參數寫不進檔案（重開後會回到預設）：%s", e)
+                saved = "（存檔失敗，重開後會回到預設）"
+        names = {"slot_roi": "投入口", "ground_roi": "地面", "max_item_area": "過大門檻", "conf": "信心門檻"}
+        return True, "已套用" + "、".join(names[k] for k in v) + saved
+
+    def _sync_detector_conf(self) -> None:
+        """信心門檻也在偵測器裡篩一次，要一起改。"""
+        if self.detector is not None and hasattr(self.detector, "conf"):
+            self.detector.conf = self.cfg.conf
 
     def step(self, dets, now):
         c = self.cfg
@@ -843,6 +962,7 @@ def main(argv=None):
     if a.close_angle is not None:
         cfg.servo_close_angle = a.close_angle
     cfg.servo_hold = a.servo_hold
+    custom_vision = bool(load_vision_file(cfg))   # 要在建立偵測器前套用，conf 才會生效
     if a.backend == "mock":
         det = MockDetector(a.scenario)
     elif a.backend == "onnx":
@@ -858,6 +978,7 @@ def main(argv=None):
     up = Uploader(cfg, offline=a.offline)
     up.start()
     gate = Gate(cfg, act, up)
+    gate.vision_custom = custom_vision
     if not a.offline:
         watcher = BinStateWatcher(cfg, gate)
         watcher.poll()

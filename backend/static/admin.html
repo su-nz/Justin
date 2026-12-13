@@ -139,6 +139,13 @@
   .vision{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:10px;align-items:start}
   @media(max-width:520px){.vision{grid-template-columns:1fr}}
   .vision svg{width:100%;aspect-ratio:4/3;background:#0f172a;border-radius:10px;display:block}
+  .vision svg.editing{cursor:crosshair;touch-action:none;outline:2px solid #facc15;outline-offset:2px}
+  /* 辨識範圍調整（#68） */
+  .tune{margin-top:8px;display:grid;gap:6px;font-size:12px}
+  .tune .r{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .tune button{padding:4px 10px;font-size:12px}
+  .tune input{width:58px;font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:6px}
+  .tune .seg button.on{background:var(--fg);color:#fff;box-shadow:none}
   .vision ul{margin:0;padding:0;list-style:none;font-size:13px;display:grid;gap:4px}
   .vision li{display:flex;justify-content:space-between;gap:8px;background:var(--soft);border-radius:8px;padding:5px 8px}
 </style>
@@ -184,7 +191,16 @@
           <div class="vision">
             <div><svg id="vis" viewBox="0 0 400 300" role="img" aria-label="相機辨識示意圖（非影像）"></svg>
               <p class="note" id="vis-note">相機辨識示意圖：只顯示辨識結果，不傳影像</p>
-              <button class="ghost" id="snap-btn" style="margin-top:6px;padding:5px 10px;font-size:12px">📷 開始傳即時照片</button></div>
+              <button class="ghost" id="snap-btn" style="margin-top:6px;padding:5px 10px;font-size:12px">📷 開始傳即時照片</button>
+              <div class="tune" id="tune">
+                <div class="r"><b>辨識範圍</b>
+                  <div class="seg" id="tune-target"><button data-t="slot_roi" class="on">投入口</button><button data-t="ground_roi">地面</button></div>
+                  <button class="ghost" id="tune-edit">✏️ 在畫面上拖曳</button></div>
+                <div class="r"><label>過大門檻 <input id="tune-area" type="number" min="5" max="100" step="5"> %</label>
+                  <label>信心門檻 <input id="tune-conf" type="number" min="10" max="95" step="5"> %</label></div>
+                <div class="r"><button id="tune-apply">套用</button><button class="ghost" id="tune-reset">恢復預設</button>
+                  <span class="note" id="tune-note" style="margin:0"></span></div>
+              </div></div>
             <div><h2 style="font-size:13px;margin-bottom:6px">相機最後看到 <small id="vis-age"></small></h2><ul id="vis-list"></ul></div>
           </div>
         </div>
@@ -519,6 +535,62 @@ document.getElementById('snap-btn').onclick=async e=>{
   }finally{btn.disabled=false}
   clearInterval(cmdPoll); let n=0; loadCommands(); cmdPoll=setInterval(()=>{loadCommands(); if(++n>=15) clearInterval(cmdPoll)},1000);
 };
+// ---- 辨識範圍調整（#68）：在畫面上拖曳畫框、調整門檻，按「套用」送 gate_vision 給 Pi
+const tune={target:'slot_roi',edit:false,draft:{},drag:null};
+const TUNE_NAME={slot_roi:'投入口',ground_roi:'地面'};
+function renderTune(d){
+  const area=document.getElementById('tune-area'), conf=document.getElementById('tune-conf'), note=document.getElementById('tune-note');
+  if(document.activeElement!==area&&!area.dataset.dirty&&d.max_item_area!=null) area.value=Math.round(d.max_item_area*100);
+  if(document.activeElement!==conf&&!conf.dataset.dirty&&d.conf!=null) conf.value=Math.round(d.conf*100);
+  const pend=Object.keys(tune.draft).map(k=>TUNE_NAME[k]);
+  note.textContent=tune.edit?`在畫面上拖曳出「${TUNE_NAME[tune.target]}」範圍`
+    :pend.length?`${pend.join('、')} 已畫好，按「套用」送出`:d.custom?'目前用調度台設定的值':'目前是預設值';
+  document.getElementById('tune-edit').textContent=tune.edit?'完成拖曳':'✏️ 在畫面上拖曳';
+  document.querySelectorAll('#tune-target button').forEach(b=>b.classList.toggle('on',b.dataset.t===tune.target));
+  document.getElementById('vis').classList.toggle('editing',tune.edit);
+}
+function visPoint(e){
+  const r=document.getElementById('vis').getBoundingClientRect(), cl=v=>Math.min(1,Math.max(0,v));
+  return [cl((e.clientX-r.left)/r.width),cl((e.clientY-r.top)/r.height)];
+}
+const vis=document.getElementById('vis');
+vis.addEventListener('pointerdown',e=>{
+  if(!tune.edit) return;
+  e.preventDefault(); vis.setPointerCapture(e.pointerId); tune.drag=visPoint(e);
+});
+vis.addEventListener('pointermove',e=>{
+  if(!tune.drag) return;
+  const [x0,y0]=tune.drag, [x1,y1]=visPoint(e);
+  tune.draft[tune.target]=[Math.min(x0,x1),Math.min(y0,y1),Math.max(x0,x1),Math.max(y0,y1)].map(v=>+v.toFixed(3));
+  renderVision(lastGate);
+});
+vis.addEventListener('pointerup',()=>{
+  if(!tune.drag) return; tune.drag=null;
+  const b=tune.draft[tune.target];
+  if(b&&(b[2]-b[0]<0.02||b[3]-b[1]<0.02)) delete tune.draft[tune.target];   // 只是點一下，不算
+  renderVision(lastGate);
+});
+document.getElementById('tune-target').onclick=e=>{const b=e.target.closest('button[data-t]'); if(b){tune.target=b.dataset.t; renderVision(lastGate)}};
+document.getElementById('tune-edit').onclick=()=>{tune.edit=!tune.edit; renderVision(lastGate)};
+['tune-area','tune-conf'].forEach(id=>document.getElementById(id).oninput=e=>e.target.dataset.dirty='1');
+async function sendVision(args){
+  if(!histBin) return false;
+  const r=await fetch(`/api/bins/${encodeURIComponent(histBin)}/commands`,{method:'POST',headers:H,body:JSON.stringify({cmd:'gate_vision',args})});
+  if(!r.ok){alert('送出失敗：'+await r.text());return false}
+  clearInterval(cmdPoll); let n=0; loadCommands(); cmdPoll=setInterval(()=>{loadCommands(); if(++n>=15) clearInterval(cmdPoll)},1000);
+  return true;
+}
+document.getElementById('tune-apply').onclick=async()=>{
+  const area=document.getElementById('tune-area'), conf=document.getElementById('tune-conf'), args={...tune.draft};
+  if(area.dataset.dirty) args.max_item_area=+area.value/100;
+  if(conf.dataset.dirty) args.conf=+conf.value/100;
+  if(!Object.keys(args).length){alert('沒有要套用的變更：先拖曳畫框或修改門檻');return}
+  if(await sendVision(args)){tune.draft={}; tune.edit=false; delete area.dataset.dirty; delete conf.dataset.dirty; renderVision(lastGate)}
+};
+document.getElementById('tune-reset').onclick=async()=>{
+  if(!confirm('把投入口、地面範圍和門檻恢復成預設值？')) return;
+  if(await sendVision({reset:true})){tune.draft={}; tune.edit=false; renderVision(lastGate)}
+};
 function renderVision(g){
   lastGate=g;
   renderSnapUi(g);
@@ -530,6 +602,9 @@ function renderVision(g){
   let h=snapActive&&snapUrl?`<image id="snap-img" href="${snapUrl}" x="0" y="0" width="400" height="300" preserveAspectRatio="none"/>`:'';
   if(d.ground_roi) h+=R(d.ground_roi,'#64748b',true,'rgba(100,116,139,.12)')+`<text x="${d.ground_roi[0]*400+6}" y="${d.ground_roi[3]*300-6}" fill="#94a3b8" font-size="12">地面</text>`;
   if(d.slot_roi) h+=R(d.slot_roi,'#38bdf8',true,'rgba(56,189,248,.1)')+`<text x="${d.slot_roi[0]*400+4}" y="${d.slot_roi[1]*300+14}" fill="#7dd3fc" font-size="12">投入口</text>`;
+  // 還沒套用的新範圍（黃色）
+  Object.entries(tune.draft).forEach(([k,b])=>{h+=R(b,'#facc15',true,'rgba(250,204,21,.15)')+`<text x="${b[0]*400+4}" y="${b[3]*300-6}" fill="#facc15" font-size="12" font-weight="700">新${TUNE_NAME[k]}</text>`});
+  renderTune(d);
   items.forEach(it=>{const b=it.box;h+=R(b,col(it.cls))+
     `<text x="${b[0]*400+3}" y="${Math.max(b[1]*300-4,12)}" fill="${col(it.cls)}" font-size="12" font-weight="700">${esc(OBJ[it.cls]||it.cls)} ${Math.round(it.conf*100)}%</text>`});
   svg.innerHTML=h;
@@ -546,7 +621,7 @@ async function loadStatus(signal){
 }
 
 // ---- 遠端控制（#41）
-const CMD={snapshot:'即時照片',gate_policy:'閘門策略',gate_open:'開門',gate_close:'關門',gate_reject:'測試拒收',gate_mode:'切換模式',lcd_text:'LCD 文字',measure_now:'立即量測',tare:'秤重歸零'};
+const CMD={gate_vision:'辨識範圍',snapshot:'即時照片',gate_policy:'閘門策略',gate_open:'開門',gate_close:'關門',gate_reject:'測試拒收',gate_mode:'切換模式',lcd_text:'LCD 文字',measure_now:'立即量測',tare:'秤重歸零'};
 const CST={pending:['等待 Pi','#c98a00'],sent:['執行中','#2563eb'],done:['完成','#1f6f4a'],failed:['失敗','#c0392b'],expired:['逾時（Pi 沒回應）','#6b7280']};
 async function loadCommands(signal){
   if(!histBin) return;
@@ -554,7 +629,7 @@ async function loadCommands(signal){
   if(!r.ok||signal?.aborted) return;
   const cs=await r.json();
   document.getElementById('cmds').innerHTML=cs.map(c=>{const [t,col]=CST[c.status]||[c.status,'#999'];
-    const arg=c.cmd==='snapshot'?(c.args.on?'→開始':'→停止'):c.cmd==='gate_policy'?`→${{auto:'自動',force_open:'強制開啟',force_lock:'強制鎖定'}[c.args.policy]||''}`:c.cmd==='gate_mode'?(c.args.mode==='camera'?'→相機':'→劇本'):c.cmd==='lcd_text'?`「${esc(c.args.text)}」`:'';
+    const arg=c.cmd==='snapshot'?(c.args.on?'→開始':'→停止'):c.cmd==='gate_policy'?`→${{auto:'自動',force_open:'強制開啟',force_lock:'強制鎖定'}[c.args.policy]||''}`:c.cmd==='gate_mode'?(c.args.mode==='camera'?'→相機':'→劇本'):c.cmd==='lcd_text'?`「${esc(c.args.text)}」`:c.cmd==='gate_vision'&&c.args.reset?'→預設':'';
     return `<div><span class="t">${new Date(c.created_at*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}</span>
       <b>${CMD[c.cmd]||esc(c.cmd)}${arg}</b><span class="st" style="color:${col}">${t}</span><span class="rs">${esc(c.result??'')}</span></div>`}).join('');
 }
