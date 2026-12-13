@@ -91,11 +91,40 @@ class EventIn(BaseModel):
 
 
 # 遠端控制（#41）：指令 → 由哪支程式執行
-COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "snapshot": "gate", "gate_vision": "gate",
+COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "snapshot": "gate", "gate_vision": "gate", "servo_angle": "gate", "servo_config": "gate",
             "lcd_text": "node", "measure_now": "node", "tare": "node"}
 GATE_MODES = {"mock", "camera"}
 GATE_POLICIES = {"auto", "force_open", "force_lock"}
 VISION_LIMITS = {"max_item_area": (0.05, 1.0), "conf": (0.1, 0.95)}  # 和 gate.py 一致（#68）
+
+
+SERVO_LIMITS = {"open_angle": (0, 180), "close_angle": (0, 180), "min_pulse_ms": (0.3, 1.2),
+                "max_pulse_ms": (1.8, 2.8), "settle_s": (0.2, 3.0)}  # 和 gate.py 一致（#71）
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _servo_args(a: dict) -> dict:
+    """servo_config：開關門角度、脈寬（毫秒）、到位等待秒數、持續出力；reset 回預設。"""
+    if a.get("reset"):
+        return {"reset": True}
+    out: dict = {}
+    for k, (lo, hi) in SERVO_LIMITS.items():
+        if k in a:
+            if not _num(a[k]) or not lo <= a[k] <= hi:
+                raise HTTPException(422, f"{k} must be between {lo} and {hi}")
+            out[k] = round(float(a[k]), 3)
+    if "hold" in a:
+        if not isinstance(a["hold"], bool):
+            raise HTTPException(422, "hold must be true or false")
+        out["hold"] = a["hold"]
+    if "min_pulse_ms" in out and "max_pulse_ms" in out and out["max_pulse_ms"] - out["min_pulse_ms"] < 0.8:
+        raise HTTPException(422, "max_pulse_ms must be at least 0.8 ms larger than min_pulse_ms")
+    if not out:
+        raise HTTPException(422, "servo_config needs open_angle, close_angle, min_pulse_ms, max_pulse_ms, settle_s, hold or reset")
+    return out
 
 
 def _vision_args(a: dict) -> dict:
@@ -372,6 +401,13 @@ def create_command(bin_id: str, body: CommandIn):
         args = {"policy": body.args["policy"]}
     elif body.cmd == "gate_vision":
         args = _vision_args(body.args)
+    elif body.cmd == "servo_angle":
+        angle = body.args.get("angle")
+        if not _num(angle) or not 0 <= angle <= 180:
+            raise HTTPException(422, "angle must be between 0 and 180")
+        args = {"angle": round(float(angle), 1)}
+    elif body.cmd == "servo_config":
+        args = _servo_args(body.args)
     elif body.cmd == "lcd_text":
         text = str(body.args.get("text", "")).strip()
         if not text or len(text) > 32:
