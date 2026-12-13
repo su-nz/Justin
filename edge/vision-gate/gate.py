@@ -1072,7 +1072,8 @@ class Gate:
                     and any(touches(d[2], hb) for hb in hboxes)]
             held_big = [d for d in held if d[0] in c.bag or area_ratio(d[2], c.slot_roi) > c.max_item_area]
             big = [d for d in slot if d[0] in c.bag] + [d for d in held_big if not (d in slot and d[0] in c.bag)]
-            small = [d for d in small if d not in big]
+            # 丟垃圾一定是手拿進來：沒有手就不靠「看到小東西」開門，背景像瓶子的東西才不會誤開
+            small = [d for d in small if d not in big] if hand else []
         self.held_big = held_big
         held_throw = bool(c.held_mode and hand and not big)
         self.held_streak = self.held_streak + 1 if held_throw else 0

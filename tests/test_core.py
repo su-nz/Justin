@@ -1069,3 +1069,11 @@ def test_held_mode_respects_bin_full_lock(tmp_path):
     for t in (0, 0.3, 0.6, 0.9):
         g.step([HAND], t)
     assert not act.is_open and len(n) == 1
+
+
+def test_held_mode_ignores_items_without_hand(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    shelf_bottle = ("bottle", 0.3, (0.1, 0.1, 0.15, 0.25))   # 背景架子上的瓶子，沒有手
+    for t in (0, 0.3, 0.6):
+        g.step([shelf_bottle], t)
+    assert not act.is_open
