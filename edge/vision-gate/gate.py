@@ -357,12 +357,38 @@ class OnnxDetector:
         self.inp = inp.name
         # 沒指定就用模型本身的輸入尺寸（例如 imgsz=320 匯出的模型），動態尺寸才退回 640
         self.imgsz = imgsz or (inp.shape[2] if isinstance(inp.shape[2], int) else 640)
+        self.cam_index = cam_index
+        self.fails = 0              # 連續讀不到畫面的次數（#74）
         self.cap = cv2.VideoCapture(cam_index)
         if not self.cap.isOpened():
             raise SystemExit(f"打不開攝影機 {cam_index!r}：用 v4l2-ctl --list-devices 確認編號，再用 --camera 指定")
 
+    REOPEN_AFTER = 20   # 連續這麼多次讀不到（約 2 秒）就重開攝影機：USB 斷線重連後舊的 handle 不會恢復（#74）
+    fails = 0
+
+    def reopen(self) -> bool:
+        """重開失敗也不能讓閘門掛掉：記 log，下一輪再試。"""
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+        try:
+            self.cap = self.cv2.VideoCapture(self.cam_index)
+            ok = bool(self.cap.isOpened())
+        except Exception as e:
+            log.warning("重新開啟相機失敗：%s", e)
+            return False
+        log.warning("相機連續 %d 次讀不到畫面，重新開啟 %r：%s", self.REOPEN_AFTER, self.cam_index, "成功" if ok else "失敗，稍後再試")
+        return ok
+
     def detect(self):
         ok, frame = self.cap.read()
+        if not ok:
+            self.fails += 1
+            if self.fails % self.REOPEN_AFTER == 0:
+                self.reopen()
+        else:
+            self.fails = 0
         if ok:
             self.last_frame = frame  # 調度台開啟即時照片時才會被編碼上傳（#56）
             self.frame_no = getattr(self, "frame_no", 0) + 1  # 即時照片只傳新畫面（#67）
