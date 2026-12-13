@@ -804,3 +804,61 @@ def test_encode_snapshot_reencodes_busy_frames_under_limit():
     frame = (np.random.rand(480, 640, 3) * 255).astype("uint8")   # 雜訊畫面 JPEG 很大
     jpg = gate.encode_snapshot(frame, 480, 90)
     assert jpg is None or (jpg[:2] == b"\xff\xd8" and len(jpg) <= gate.SNAPSHOT_LIMIT)
+def test_parse_roi_and_clean_vision():
+    assert gate.parse_roi("0.1,0.2,0.5,0.6") == (0.1, 0.2, 0.5, 0.6)
+    assert gate.parse_roi([0.1, 0.2, 0.5, 0.6]) == (0.1, 0.2, 0.5, 0.6)
+    for bad in ("0.5,0.2,0.1,0.6", "0,0,1.2,1", "1,2,3", "a,b,c,d", [0.1, 0.1, 0.11, 0.5], None):
+        assert gate.parse_roi(bad) is None, bad
+    v = gate.clean_vision({"slot_roi": "0.2,0.1,0.8,0.5", "max_item_area": 2, "conf": "0.4", "junk": 1})
+    assert v == {"slot_roi": (0.2, 0.1, 0.8, 0.5), "conf": 0.4}          # 超出範圍與不認得的鍵都丟掉
+
+
+def test_gate_vision_command_applies_persists_and_resets(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    cfg.vision_file = str(tmp_path / "cfg" / "vision.json")
+    g.detector = SimpleNamespace(conf=0.5)
+    default_slot = cfg.slot_roi
+    # 杯子在新投入口外 → 不開
+    cup_right = [("cup", 0.9, (0.82, 0.62, 0.9, 0.72))]
+    g.step(cup_right, 0); g.step(cup_right, 0.5)
+    assert not act.is_open
+    ok, msg = g.handle_command("gate_vision", {"slot_roi": [0.7, 0.5, 1.0, 0.9], "conf": 0.4}, 1)
+    assert ok and "投入口" in msg and cfg.slot_roi == (0.7, 0.5, 1.0, 0.9)
+    assert g.detector.conf == 0.4 and g.snapshot()["detections"]["custom"] is True
+    g.step(cup_right, 1); g.step(cup_right, 1.5)
+    assert act.is_open                                                    # 新範圍立刻生效
+    # 重開閘門：從檔案讀回
+    cfg2 = gate.Cfg(); cfg2.vision_file = cfg.vision_file
+    assert gate.load_vision_file(cfg2)["slot_roi"] == (0.7, 0.5, 1.0, 0.9) and cfg2.conf == 0.4
+    assert g.handle_command("gate_vision", {"slot_roi": [2, 0, 1, 1]}, 2)[0] is False
+    ok, _ = g.handle_command("gate_vision", {"reset": True}, 3)
+    assert ok and cfg.slot_roi == default_slot and not (tmp_path / "cfg" / "vision.json").exists()
+    assert g.snapshot()["detections"]["custom"] is False
+
+
+def test_load_vision_file_ignores_broken_file(tmp_path):
+    cfg = gate.Cfg(); cfg.vision_file = str(tmp_path / "v.json")
+    (tmp_path / "v.json").write_text("{not json")
+    before = cfg.slot_roi
+    assert gate.load_vision_file(cfg) == {} and cfg.slot_roi == before
+
+
+def test_backend_validates_gate_vision(tmp_path, monkeypatch):
+    cl, adm = _cmd_client(tmp_path, monkeypatch)
+    with cl:
+        cl.post("/api/bins", headers=adm, json={"id": "A", "name": "A", "lat": 25.0, "lng": 121.5})
+        post = lambda args: cl.post("/api/bins/A/commands", headers=adm, json={"cmd": "gate_vision", "args": args})
+        r = post({"slot_roi": [0.1, 0.2, 0.5, 0.6], "max_item_area": 0.5, "x": 1})
+        assert r.status_code == 200 and r.json()["target"] == "gate"
+        assert r.json()["args"] == {"slot_roi": [0.1, 0.2, 0.5, 0.6], "max_item_area": 0.5}
+        assert post({"reset": True}).json()["args"] == {"reset": True}
+        for bad in ({}, {"slot_roi": [0.5, 0.2, 0.1, 0.6]}, {"slot_roi": [0, 0, 1]}, {"ground_roi": [0, 0, 1, 1.5]},
+                    {"conf": 0.99}, {"max_item_area": "big"}, {"slot_roi": [True, 0, 1, 1]}):
+            assert post(bad).status_code == 422, bad
+
+
+def test_vision_from_env(monkeypatch):
+    monkeypatch.setenv("GATE_SLOT_ROI", "0.3,0.1,0.7,0.4")
+    monkeypatch.setenv("GATE_CONF", "0.35")
+    monkeypatch.setenv("GATE_MAX_ITEM_AREA", "oops")
+    assert gate._env_vision() == {"slot_roi": (0.3, 0.1, 0.7, 0.4), "conf": 0.35}

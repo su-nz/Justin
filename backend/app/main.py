@@ -91,10 +91,37 @@ class EventIn(BaseModel):
 
 
 # 遠端控制（#41）：指令 → 由哪支程式執行
-COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "snapshot": "gate",
+COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "snapshot": "gate", "gate_vision": "gate",
             "lcd_text": "node", "measure_now": "node", "tare": "node"}
 GATE_MODES = {"mock", "camera"}
 GATE_POLICIES = {"auto", "force_open", "force_lock"}
+VISION_LIMITS = {"max_item_area": (0.05, 1.0), "conf": (0.1, 0.95)}  # 和 gate.py 一致（#68）
+
+
+def _vision_args(a: dict) -> dict:
+    """gate_vision：投入口／地面範圍（正規化 x0,y0,x1,y1）與門檻；reset 回預設。"""
+    if a.get("reset"):
+        return {"reset": True}
+    out: dict = {}
+    for k in ("slot_roi", "ground_roi"):
+        if k not in a:
+            continue
+        v = a[k]
+        if (not isinstance(v, list) or len(v) != 4
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 1 for x in v)
+                or v[2] - v[0] < 0.02 or v[3] - v[1] < 0.02):
+            raise HTTPException(422, f"{k} must be [x0,y0,x1,y1] within 0–1, x0<x1, y0<y1")
+        out[k] = [round(float(x), 4) for x in v]
+    for k, (lo, hi) in VISION_LIMITS.items():
+        if k not in a:
+            continue
+        v = a[k]
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not lo <= v <= hi:
+            raise HTTPException(422, f"{k} must be between {lo} and {hi}")
+        out[k] = round(float(v), 3)
+    if not out:
+        raise HTTPException(422, "gate_vision needs slot_roi, ground_roi, max_item_area, conf or reset")
+    return out
 COMMAND_TTL_S = 60  # 超過這麼久沒被裝置取走就不送（避免裝置離線很久後才突然動作）
 
 
@@ -343,6 +370,8 @@ def create_command(bin_id: str, body: CommandIn):
         if body.args.get("policy") not in GATE_POLICIES:
             raise HTTPException(422, f"policy must be one of {sorted(GATE_POLICIES)}")
         args = {"policy": body.args["policy"]}
+    elif body.cmd == "gate_vision":
+        args = _vision_args(body.args)
     elif body.cmd == "lcd_text":
         text = str(body.args.get("text", "")).strip()
         if not text or len(text) > 32:
