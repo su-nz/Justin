@@ -862,3 +862,68 @@ def test_vision_from_env(monkeypatch):
     monkeypatch.setenv("GATE_CONF", "0.35")
     monkeypatch.setenv("GATE_MAX_ITEM_AREA", "oops")
     assert gate._env_vision() == {"slot_roi": (0.3, 0.1, 0.7, 0.4), "conf": 0.35}
+
+
+def _servo_gate(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    cfg.servo_file = str(tmp_path / "cfg" / "servo.json")
+    return cfg, act, g
+
+
+def test_servo_angle_manual_mode_pauses_auto_then_returns(tmp_path):
+    cfg, act, g = _servo_gate(tmp_path)
+    ok, msg = g.handle_command("servo_angle", {"angle": 150}, 0)
+    assert ok and act.angle == 150 and "150°" in msg
+    g.step(CUP_IN_SLOT, 1); g.step(CUP_IN_SLOT, 1.5)          # 手動中：看到杯子也不自動開
+    assert act.angle == 150 and not act.is_open and g.reason.startswith("手動操控中")
+    assert g.snapshot()["servo"]["manual_until"] == gate.MANUAL_S
+    g.step([], gate.MANUAL_S + 1)                              # 時間到 → 回到關門角度
+    assert g.manual_until == 0 and act.angle == cfg.servo_close_angle
+    assert g.handle_command("servo_angle", {"angle": 200}, 0)[0] is False
+    assert g.handle_command("servo_angle", {"angle": "x"}, 0)[0] is False
+
+
+def test_gate_close_ends_manual_mode(tmp_path):
+    cfg, act, g = _servo_gate(tmp_path)
+    g.handle_command("servo_angle", {"angle": 120}, 0)
+    g.handle_command("gate_close", {}, 1)
+    assert g.manual_until == 0 and act.angle == cfg.servo_close_angle
+
+
+def test_servo_config_applies_persists_and_resets(tmp_path):
+    cfg, act, g = _servo_gate(tmp_path)
+    ok, msg = g.handle_command("servo_config", {"open_angle": 170, "settle_s": 1.5, "max_pulse_ms": 2.6}, 0)
+    assert ok and cfg.servo_open_angle == 170 and cfg.servo_settle_s == 1.5 and cfg.servo_max_pulse == 0.0026
+    assert "開門 170°" in msg and g.snapshot()["servo"]["custom"] is True
+    act.open()
+    assert act.angle == 170
+    g.handle_command("servo_config", {"open_angle": 160}, 1)  # 開著時改開門角度 → 直接轉過去
+    assert act.angle == 160
+    cfg2 = gate.Cfg(); cfg2.servo_file = cfg.servo_file
+    assert gate.load_servo_file(cfg2)["open_angle"] == 160 and cfg2.servo_max_pulse == 0.0026
+    assert g.handle_command("servo_config", {"min_pulse_ms": 1.2, "max_pulse_ms": 1.8}, 2)[0] is False
+    ok, _ = g.handle_command("servo_config", {"reset": True}, 3)
+    assert ok and cfg.servo_open_angle == 90 and cfg.servo_max_pulse == 0.0025
+    assert not (tmp_path / "cfg" / "servo.json").exists() and g.snapshot()["servo"]["custom"] is False
+
+
+def test_clean_servo_drops_invalid():
+    v = gate.clean_servo({"open_angle": 181, "close_angle": "10", "settle_s": 9, "hold": 1, "x": 1})
+    assert v == {"close_angle": 10.0, "hold": True}
+
+
+def test_backend_validates_servo_commands(tmp_path, monkeypatch):
+    cl, adm = _cmd_client(tmp_path, monkeypatch)
+    with cl:
+        cl.post("/api/bins", headers=adm, json={"id": "A", "name": "A", "lat": 25.0, "lng": 121.5})
+        post = lambda cmd, args: cl.post("/api/bins/A/commands", headers=adm, json={"cmd": cmd, "args": args})
+        r = post("servo_angle", {"angle": 135})
+        assert r.status_code == 200 and r.json()["target"] == "gate" and r.json()["args"] == {"angle": 135.0}
+        for bad in ({}, {"angle": -1}, {"angle": 181}, {"angle": "90"}, {"angle": True}):
+            assert post("servo_angle", bad).status_code == 422, bad
+        r = post("servo_config", {"open_angle": 170, "hold": True, "junk": 1})
+        assert r.json()["args"] == {"open_angle": 170.0, "hold": True}
+        assert post("servo_config", {"reset": True}).json()["args"] == {"reset": True}
+        for bad in ({}, {"open_angle": 200}, {"min_pulse_ms": 0.1}, {"settle_s": 5}, {"hold": "yes"},
+                    {"min_pulse_ms": 1.2, "max_pulse_ms": 1.9}):
+            assert post("servo_config", bad).status_code == 422, bad

@@ -155,6 +155,8 @@ python3 edge/vision-gate/gate.py --backend mock --scenario edge/vision-gate/scen
 
 **辨識範圍與門檻（#68）**：投入口範圍、地面範圍（正規化 `x0,y0,x1,y1`）、過大門檻（物體佔投入口面積比）和信心門檻，可以用環境變數 `GATE_SLOT_ROI`、`GATE_GROUND_ROI`、`GATE_MAX_ITEM_AREA`、`GATE_CONF` 設定，也可以在調度台開即時照片後按「✏️ 在畫面上拖曳」畫框、修改門檻再按「套用」（遠端指令 `gate_vision`）。調度台的設定會立刻生效，並存進 `GATE_VISION_FILE`（預設 `~/.config/smartbin/gate-vision.json`），換模式或重開服務後保留；按「恢復預設」會刪掉這個檔案，回到環境變數或預設值。優先順序：預設值 < 環境變數 < 調度台。
 
+**馬達手動操控（#71）**：調度台「遠端控制 → 馬達」的滑桿放開就讓擋板轉到該角度（遠端指令 `servo_angle`，0–180°），之後 60 秒不自動開關（按開門、關門或切換策略會提早結束），時間到回到關門位置。「設為開門角度／關門角度」和「馬達進階設定」（最小／最大脈寬 ms、到位等待秒數、持續出力）用 `servo_config` 送出，立刻套用並存進 `GATE_SERVO_FILE`（預設 `~/.config/smartbin/gate-servo.json`），優先於服務的 `--open-angle`／`--close-angle`；按「恢復預設」回到服務參數。轉不滿 180° 時把脈寬範圍放寬；擋板轉到一半停住時把到位等待調長或勾持續出力。
+
 **元件狀態（#53）**：調度台焦點卡片顯示每個元件的狀態。`node_pi.py` 在狀態改變或每 10 秒上報（超音波「距離太近／收不到回波」與連續輪數、秤重逾時／未校正、LCD 錯誤），`gate.py` 每 2 秒上報（模式、相機 FPS、擋板、最後辨識到的物品與座標）。**只傳辨識結果，不傳影像**，調度台用示意框畫出物品位置。
 
 **遠端控制（#41）**：調度台焦點桶卡片的「遠端控制」可以開關擋板、測試拒收、切換劇本／相機模式、在 LCD 顯示英數字、立即量測、秤重歸零。Pi 每 2 秒主動向後端拿指令（不用開 port）。`gate.py` 要用 `run-gate.sh` 啟動，模式切換才會自動重開；相機模式啟動失敗（例如沒有模型）會自動退回劇本。
@@ -183,7 +185,7 @@ python edge/vision-gate/gate.py --backend onnx --model yolo11n.onnx --labels coc
 | POST | `/api/bins`、`/api/dispatch/plan`、`/api/events/{id}/resolve` | `Authorization: Bearer <ADMIN_TOKEN>` |
 | GET | `/api/events`、`/api/dispatch/latest`、`/api/admin/bins`（調度台用，多 `last_seen`、`open_events`、最新原始讀值 `dist_mm`、`blocked`） | admin |
 | GET | `/api/bins/{id}/history?hours=1&max_points=300`（最近 N 小時 telemetry，依時間排序；`hours` ≤ 168，點數超過 `max_points` 會等距抽樣並保留最後一筆） | admin |
-| POST、GET | `/api/bins/{id}/commands`（遠端控制：`gate_open`、`gate_close`、`gate_reject`、`gate_mode`、`gate_policy`、`snapshot`、`gate_vision`、`lcd_text`、`measure_now`、`tare`；60 秒沒被裝置取走就逾時） | admin |
+| POST、GET | `/api/bins/{id}/commands`（遠端控制：`gate_open`、`gate_close`、`gate_reject`、`gate_mode`、`gate_policy`、`snapshot`、`gate_vision`、`servo_angle`、`servo_config`、`lcd_text`、`measure_now`、`tare`；60 秒沒被裝置取走就逾時） | admin |
 | GET | `/api/device/commands?bin_id=&target=gate\|node`、POST `/api/device/commands/{id}/result?bin_id=`（裝置輪詢指令、回報結果） | `X-Device-Token` |
 | POST | `/api/device/status`（元件狀態：`source` 為 `node` 或 `gate`，只存最新一筆，上限 8 KB，不收影像） | `X-Device-Token` |
 | POST | `/api/device/snapshot?bin_id=`（即時照片，`image/jpeg` ≤ 80 KB，只存在記憶體） | `X-Device-Token` |

@@ -140,9 +140,72 @@ class Cfg:
     mode_file: str = os.environ.get("GATE_MODE_FILE", "/tmp/smartbin-gate-mode")  # run-gate.sh 依此選模式
     # 調度台調整的辨識參數存這裡，換模式、重開服務都保留（#68）；空字串 = 不存
     vision_file: str = os.environ.get("GATE_VISION_FILE", os.path.expanduser("~/.config/smartbin/gate-vision.json"))
+    # 調度台調整的伺服設定（#71）；空字串 = 不存
+    servo_file: str = os.environ.get("GATE_SERVO_FILE", os.path.expanduser("~/.config/smartbin/gate-servo.json"))
 
 
 VISION_KEYS = ("slot_roi", "ground_roi", "max_item_area", "conf")
+
+# ----------------------------------------------------------------------------- 伺服設定（#71）
+# 調度台可調：開關門角度、脈寬（毫秒）、到位等待秒數、持續出力。優先序：預設 < 服務參數 < GATE_SERVO_FILE
+SERVO_LIMITS = {"open_angle": (0.0, 180.0), "close_angle": (0.0, 180.0),
+                "min_pulse_ms": (0.3, 1.2), "max_pulse_ms": (1.8, 2.8), "settle_s": (0.2, 3.0)}
+SERVO_ATTR = {"open_angle": "servo_open_angle", "close_angle": "servo_close_angle",
+              "min_pulse_ms": "servo_min_pulse", "max_pulse_ms": "servo_max_pulse",
+              "settle_s": "servo_settle_s", "hold": "servo_hold"}
+MANUAL_S = 60.0   # 手動轉角度後，這麼久不讓自動判斷動擋板
+
+
+def clean_servo(d: dict) -> dict:
+    """只留下合法的伺服設定；脈寬以毫秒表示。"""
+    out = {}
+    for k, (lo, hi) in SERVO_LIMITS.items():
+        if k in d:
+            try:
+                v = float(d[k])
+            except (TypeError, ValueError):
+                v = None
+            if v is None or not lo <= v <= hi:
+                log.warning("忽略不合法的伺服設定 %s=%r（範圍 %s–%s）", k, d[k], lo, hi)
+            else:
+                out[k] = round(v, 3)
+    if "hold" in d:
+        out["hold"] = bool(d["hold"])
+    lo = out.get("min_pulse_ms"); hi = out.get("max_pulse_ms")
+    if lo is not None and hi is not None and hi - lo < 0.8:
+        log.warning("脈寬範圍太窄（%s–%s ms），忽略", lo, hi)
+        out.pop("min_pulse_ms"); out.pop("max_pulse_ms")
+    return out
+
+
+def servo_settings(cfg) -> dict:
+    """cfg 目前的伺服設定（給調度台與存檔用，脈寬換成毫秒）。"""
+    return {"open_angle": cfg.servo_open_angle, "close_angle": cfg.servo_close_angle,
+            "min_pulse_ms": round(cfg.servo_min_pulse * 1000, 3), "max_pulse_ms": round(cfg.servo_max_pulse * 1000, 3),
+            "settle_s": cfg.servo_settle_s, "hold": cfg.servo_hold}
+
+
+def apply_servo(cfg, v: dict) -> None:
+    for k, val in v.items():
+        setattr(cfg, SERVO_ATTR[k], val / 1000 if k.endswith("_pulse_ms") else val)
+
+
+def load_servo_file(cfg) -> dict:
+    """讀調度台存的伺服設定並套用；沒有或壞掉就維持原值。"""
+    if not cfg.servo_file:
+        return {}
+    try:
+        saved = json.loads(Path(cfg.servo_file).read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("伺服設定檔讀不到，用預設值：%s", e)
+        return {}
+    v = clean_servo(saved if isinstance(saved, dict) else {})
+    apply_servo(cfg, v)
+    if v:
+        log.info("套用調度台存的伺服設定：%s", v)
+    return v
 
 
 def load_vision_file(cfg: Cfg) -> dict:
@@ -357,14 +420,11 @@ class Actuators:
     def __init__(self, cfg: Cfg, dry: bool):
         self.dry = dry
         self.cfg = cfg
+        self.angle: float | None = None     # 最後一次命令的角度（#71）
+        self._pulses = (cfg.servo_min_pulse, cfg.servo_max_pulse)
         if not dry:
-            from gpiozero import LED, AngularServo, Buzzer
-            self.servo = AngularServo(cfg.servo_pin, min_angle=0, max_angle=180,
-                                      min_pulse_width=cfg.servo_min_pulse,
-                                      max_pulse_width=cfg.servo_max_pulse,
-                                      # 第一個 PWM 就是校正後的關門角度，不要先送預設的 0°
-                                      initial_angle=cfg.servo_close_angle,
-                                      pin_factory=servo_pin_factory())
+            from gpiozero import LED, Buzzer
+            self.servo = self._make_servo()
             self.g, self.r = LED(cfg.led_green), LED(cfg.led_red)
             self.buzzer = Buzzer(cfg.buzzer_pin)
         self.is_open = False
@@ -372,8 +432,37 @@ class Actuators:
         self._detach_timer: threading.Timer | None = None
         self.close()
 
+    def _make_servo(self):
+        from gpiozero import AngularServo
+        c = self.cfg
+        return AngularServo(c.servo_pin, min_angle=0, max_angle=180,
+                            min_pulse_width=c.servo_min_pulse, max_pulse_width=c.servo_max_pulse,
+                            # 第一個 PWM 就是校正後的關門角度，不要先送預設的 0°
+                            initial_angle=c.servo_close_angle, pin_factory=servo_pin_factory())
+
+    def reconfigure(self) -> None:
+        """伺服設定改了（#71）：脈寬變了要重建 AngularServo，然後轉到目前狀態的新角度。"""
+        c = self.cfg
+        if (c.servo_min_pulse, c.servo_max_pulse) != self._pulses:
+            self._pulses = (c.servo_min_pulse, c.servo_max_pulse)
+            if not self.dry:
+                if self._detach_timer is not None:
+                    self._detach_timer.cancel()
+                    self._detach_timer = None
+                self.servo.close()
+                self.servo = self._make_servo()
+        self._move(c.servo_open_angle if self.is_open else c.servo_close_angle)
+
+    def move_to(self, angle: float) -> None:
+        """手動轉到指定角度（#71）；不改變 is_open，也不動燈號。"""
+        log.info("SERVO %.0f°（手動）", angle)
+        self._move(angle)
+
     def _move(self, angle: float, settle: bool = True) -> None:
         """轉到 angle；不是 servo_hold 時，到位後停 PWM，下次設定角度 gpiozero 會自動恢復輸出。"""
+        self.angle = angle
+        if self.dry:
+            return
         if self._detach_timer is not None:
             self._detach_timer.cancel()  # 上一個動作的 detach 不能打斷這次轉動
             self._detach_timer = None
@@ -386,8 +475,8 @@ class Actuators:
     def open(self):
         self.is_open = True
         log.info("GATE OPEN")
+        self._move(self.cfg.servo_open_angle)
         if not self.dry:
-            self._move(self.cfg.servo_open_angle)
             self.g.on()
             self.r.off()
             write_gate_status(self.cfg.status_file, "open")
@@ -395,8 +484,8 @@ class Actuators:
     def close(self, settle: bool = True):
         self.is_open = False
         log.info("GATE CLOSE")
+        self._move(self.cfg.servo_close_angle, settle)
         if not self.dry:
-            self._move(self.cfg.servo_close_angle, settle)
             self.g.off()
             write_gate_status(self.cfg.status_file, "close")
 
@@ -659,6 +748,9 @@ class Gate:
         self.last_dets_ts: float | None = None
         self.last_action: tuple[str, float] | None = None
         self.vision_custom = False    # 辨識參數是否來自調度台（#68）
+        self.servo_custom = False     # 伺服設定是否來自調度台（#71）
+        self.manual_until = 0.0       # 手動轉角度的期限；期間自動判斷不動擋板（#71）
+        self._servo_base = servo_settings(cfg)   # 「恢復預設」回到的值；main 會換成服務參數套用後的值
 
     POLICIES = ("auto", "force_open", "force_lock")
     LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒",
@@ -698,7 +790,10 @@ class Gate:
             "gate": {"open": bool(self.act.is_open), "bin_full_lock": bool(self.bin_full),
                      "bin_blocked": bool(self.bin_blocked), "lock_when_blocked": self.cfg.lock_when_blocked,
                      "policy": self.policy, "lock": self.lock_reason(), "reason": self.reason,
-                     "last_reject_ts": getattr(self.act, "last_reject_ts", None)},
+                     "last_reject_ts": getattr(self.act, "last_reject_ts", None),
+                     "manual": self.manual_until > 0},
+            "servo": {**servo_settings(self.cfg), "angle": getattr(self.act, "angle", None),
+                      "custom": self.servo_custom, "manual_until": self.manual_until or None},
             "detections": {"items": self.last_dets, "ts": self.last_dets_ts,
                            "slot_roi": list(c.slot_roi), "ground_roi": list(c.ground_roi),
                            "max_item_area": c.max_item_area, "conf": c.conf, "custom": self.vision_custom},
@@ -715,7 +810,7 @@ class Gate:
                 c = self.commands.get_nowait()
             except queue.Empty:
                 return
-            if c["cmd"] in ("gate_policy", "gate_mode", "snapshot", "gate_vision"):
+            if c["cmd"] in ("gate_policy", "gate_mode", "snapshot", "gate_vision", "servo_config"):
                 ok, result = self.handle_command(c["cmd"], c.get("args") or {}, now)
             else:
                 ok, result = False, "閘門正在重新啟動，請再按一次"
@@ -735,6 +830,21 @@ class Gate:
                 self.reporter.report(c["id"], ok, result)
 
     def handle_command(self, cmd: str, args: dict, now: float) -> tuple[bool, str]:
+        if cmd in ("gate_open", "gate_close", "gate_policy") and self.manual_until:
+            self._end_manual()          # 按了開門／關門／策略 → 結束手動，交回正常控制
+        if cmd == "servo_angle":
+            try:
+                angle = float(args.get("angle"))
+            except (TypeError, ValueError):
+                return False, "角度要是數字"
+            if not 0 <= angle <= 180:
+                return False, "角度要在 0–180 之間"
+            self.act.move_to(angle)
+            self.manual_until = now + MANUAL_S
+            self.reason = f"手動操控：{angle:.0f}°"
+            return True, f"已轉到 {angle:.0f}°（{MANUAL_S:.0f} 秒內不自動開關）"
+        if cmd == "servo_config":
+            return self.set_servo(args)
         if cmd == "gate_open":
             if not self.act.is_open:
                 self.act.open()
@@ -825,6 +935,55 @@ class Gate:
         names = {"slot_roi": "投入口", "ground_roi": "地面", "max_item_area": "過大門檻", "conf": "信心門檻"}
         return True, "已套用" + "、".join(names[k] for k in v) + saved
 
+    def set_servo(self, args: dict) -> tuple[bool, str]:
+        """遠端調整伺服設定（#71），立刻套用並存檔；reset = 回到服務參數／預設值。"""
+        c = self.cfg
+        if args.get("reset"):
+            apply_servo(c, self.servo_base)
+            try:
+                if c.servo_file:
+                    Path(c.servo_file).unlink(missing_ok=True)
+            except OSError as e:
+                log.warning("刪不掉伺服設定檔：%s", e)
+            self.servo_custom = False
+            if not self.manual_until:
+                self.act.reconfigure()
+            return True, "已恢復預設的伺服設定"
+        v = clean_servo({k: args[k] for k in SERVO_ATTR if k in args})
+        if not v:
+            return False, "沒有合法的伺服設定"
+        apply_servo(c, v)
+        if c.servo_max_pulse - c.servo_min_pulse < 0.0008:
+            apply_servo(c, {k: self.servo_base[k] for k in ("min_pulse_ms", "max_pulse_ms")})
+            return False, "脈寬範圍太窄，已還原"
+        self.servo_custom = True
+        if not self.manual_until:     # 手動中不打斷使用者擺的角度，結束時會套用
+            self.act.reconfigure()
+        saved = ""
+        if c.servo_file:
+            try:
+                Path(c.servo_file).parent.mkdir(parents=True, exist_ok=True)
+                tmp = f"{c.servo_file}.tmp"
+                Path(tmp).write_text(json.dumps(servo_settings(c)))
+                os.replace(tmp, c.servo_file)
+            except OSError as e:
+                log.warning("伺服設定寫不進檔案（重開後會回到預設）：%s", e)
+                saved = "（存檔失敗，重開後會回到預設）"
+        names = {"open_angle": f"開門 {c.servo_open_angle:.0f}°", "close_angle": f"關門 {c.servo_close_angle:.0f}°",
+                 "min_pulse_ms": "脈寬", "max_pulse_ms": "脈寬", "settle_s": f"等待 {c.servo_settle_s:g} 秒",
+                 "hold": "持續出力" if c.servo_hold else "到位後放鬆"}
+        return True, "已套用 " + "、".join(dict.fromkeys(names[k] for k in v)) + saved
+
+    @property
+    def servo_base(self) -> dict:
+        """reset 要回到的值：啟動時（服務參數套用後、讀檔前）的設定。"""
+        return self._servo_base
+
+    def _end_manual(self) -> None:
+        """手動時間到或使用者按了其他控制：擋板回到目前狀態該有的角度。"""
+        self.manual_until = 0.0
+        self.act.reconfigure()
+
     def _sync_detector_conf(self) -> None:
         """信心門檻也在偵測器裡篩一次，要一起改。"""
         if self.detector is not None and hasattr(self.detector, "conf"):
@@ -846,7 +1005,11 @@ class Gate:
         self.small_streak = self.small_streak + 1 if small and not big else 0
         lock = self.lock_reason()
 
-        if self.policy == "force_open":  # 強制開啟：不管看到什麼都開著（地面監看照常）
+        if self.manual_until and now >= self.manual_until:
+            self._end_manual()
+        if self.manual_until:          # 手動操控中：不自動開關擋板，地面監看照常（#71）
+            self.reason = f"手動操控中（{self.manual_until - now:.0f} 秒後回到自動）"
+        elif self.policy == "force_open":  # 強制開啟：不管看到什麼都開著（地面監看照常）
             if not self.act.is_open:
                 self.act.open()
             self.open_until = now + c.open_s
@@ -869,10 +1032,11 @@ class Gate:
                     self.act.open()
                 self.open_until = now + c.open_s
 
-        if self.policy != "force_open" and self.act.is_open and now > self.open_until and not hand:
-            self.act.close()
-        if self.policy != "force_open":
-            self.reason = self._explain(dets, slot, big, small, hand, lock, now)
+        if not self.manual_until:
+            if self.policy != "force_open" and self.act.is_open and now > self.open_until and not hand:
+                self.act.close()
+            if self.policy != "force_open":
+                self.reason = self._explain(dets, slot, big, small, hand, lock, now)
 
         # 2) 地面監看：低頻率計算覆蓋率
         if now >= self.next_ground:
@@ -963,6 +1127,8 @@ def main(argv=None):
         cfg.servo_close_angle = a.close_angle
     cfg.servo_hold = a.servo_hold
     custom_vision = bool(load_vision_file(cfg))   # 要在建立偵測器前套用，conf 才會生效
+    servo_base = servo_settings(cfg)              # 調度台「恢復預設」回到這裡（服務參數）
+    custom_servo = bool(load_servo_file(cfg))     # 調度台存的伺服設定優先於服務參數（#71）
     if a.backend == "mock":
         det = MockDetector(a.scenario)
     elif a.backend == "onnx":
@@ -979,6 +1145,7 @@ def main(argv=None):
     up.start()
     gate = Gate(cfg, act, up)
     gate.vision_custom = custom_vision
+    gate.servo_custom, gate._servo_base = custom_servo, servo_base
     if not a.offline:
         watcher = BinStateWatcher(cfg, gate)
         watcher.poll()
