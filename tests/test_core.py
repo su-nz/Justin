@@ -862,3 +862,14 @@ def test_vision_from_env(monkeypatch):
     monkeypatch.setenv("GATE_CONF", "0.35")
     monkeypatch.setenv("GATE_MAX_ITEM_AREA", "oops")
     assert gate._env_vision() == {"slot_roi": (0.3, 0.1, 0.7, 0.4), "conf": 0.35}
+
+
+def test_snapshot_rate_window_resets_while_idle(tmp_path, monkeypatch):
+    cfg, act, g = _policy_gate(tmp_path)
+    snd = gate.SnapshotSender(cfg, g)
+    snd.window = (0.0, 0)                                 # 很久以前開始、一直沒在傳
+    calls = []
+    monkeypatch.setattr(gate.time, "sleep", lambda s: calls.append(s) or (_ for _ in ()).throw(StopIteration))
+    with pytest.raises(StopIteration):
+        snd.run()                                         # 沒開啟 → 跑一輪就睡
+    assert snd.window[0] > 0 and g.snapshot_rate is None  # 窗格重設到現在

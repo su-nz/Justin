@@ -623,7 +623,9 @@ class SnapshotSender(threading.Thread):
                 self.post_snapshot()
                 time.sleep(max(0.02, period - (time.monotonic() - t0)))
             else:
+                # 沒在傳時重設計算窗格：下次開啟的前 5 秒才不會把關閉期間算進去，顯示成 0 張／秒
                 self.gate.snapshot_rate = None
+                self.window = (time.monotonic(), self.sent)
                 time.sleep(0.5)
 
 
