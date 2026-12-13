@@ -873,4 +873,3 @@ def test_vision_from_env(monkeypatch):
     monkeypatch.setenv("GATE_CONF", "0.35")
     monkeypatch.setenv("GATE_MAX_ITEM_AREA", "oops")
     assert gate._env_vision() == {"slot_roi": (0.3, 0.1, 0.7, 0.4), "conf": 0.35}
-
