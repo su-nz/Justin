@@ -419,3 +419,48 @@ def test_scale_state_tracks_timeouts():
     node = node_pi.Node("NTNU-01", 30, type("S", (), {"read_cm": lambda self: 20.0})(), scale, hx_scale=1.0, hx_offset=1000.0)
     assert node.read_weight() is None and node.scale_state == "timeout"
     assert node.read_weight() == 500.0 and node.scale_state == "ok"
+
+
+def test_parse_throttled_and_system_health():
+    assert node_pi.parse_throttled("throttled=0x50005\n") == 0x50005
+    assert node_pi.parse_throttled("garbage") is None
+    ok = node_pi.system_health(52.345, 0)
+    assert ok == {"state": "ok", "temp_c": 52.3, "throttled": "0x0", "now": [], "past": []}
+    assert node_pi.system_health(72.0, 0)["state"] == "warn"
+    past = node_pi.system_health(50.0, 0x50000)          # 開機後曾低電壓、曾降頻
+    assert past["state"] == "warn" and past["past"] == ["under_voltage", "throttled"] and past["now"] == []
+    now = node_pi.system_health(50.0, 0x50005)
+    assert now["state"] == "hot" and now["now"] == ["under_voltage", "throttled"]
+    assert node_pi.system_health(81.0, None)["state"] == "hot"
+    assert node_pi.system_health(None, None)["state"] == "unavailable"
+
+
+def test_system_monitor_reads_and_caches(tmp_path):
+    temp = tmp_path / "temp"
+    temp.write_text("54012\n")
+    t = [0.0]
+    mon = node_pi.SystemMonitor(str(temp), throttled_cmd=(), cache_s=5, clock=lambda: t[0])
+    assert mon.read()["temp_c"] == 54.0 and mon.read()["state"] == "ok"
+    temp.write_text("83000\n")
+    t[0] = 4.0
+    assert mon.read()["temp_c"] == 54.0                  # 還在快取內
+    t[0] = 5.0
+    assert mon.read()["state"] == "hot"
+
+
+def test_system_monitor_missing_sources_is_unavailable(tmp_path):
+    mon = node_pi.SystemMonitor(str(tmp_path / "nope"), throttled_cmd=("smartbin-no-such-cmd",))
+    assert mon.read()["state"] == "unavailable"
+
+
+def test_system_state_change_reports_immediately():
+    sent = []
+    sysmon = type("M", (), {"health": {"state": "ok", "now": []}, "read": lambda self: self.health})()
+    node = node_pi.Node("NTNU-01", 30, type("S", (), {"read_cm": lambda self: 20.0})(),
+                        status_poster=sent.append, system=sysmon)
+    node.step(); node.step()
+    assert len(sent) == 1 and sent[-1]["system"]["state"] == "ok"
+    sysmon.health = {"state": "hot", "now": ["throttled"]}
+    node.step()                                          # 沒到 10 秒心跳也要立刻上報
+    assert len(sent) == 2 and sent[-1]["system"]["now"] == ["throttled"]
+    assert node_pi.Node("X", 30, None).components(None, None, False)["system"] == {"state": "disabled"}

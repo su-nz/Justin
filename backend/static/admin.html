@@ -433,6 +433,14 @@ function renderStatus(st){
     const LC={ok:['ok','正常',''],error:['bad','寫入失敗',esc(lc.error||'')],unavailable:['bad','無法使用',esc(lc.error||'檢查 I²C 位址')],disabled:['off','未啟用','']};
     const [k2,m2,s2]=LC[lc.state]||['off',esc(lc.state),''];
     t.push(tile(k2,'LCD',m2,s2));
+    // Pi 主機溫度與降頻（#64）
+    const sy=c.system||{}, FL={under_voltage:'低電壓',freq_capped:'頻率受限',throttled:'降頻',soft_temp_limit:'過熱軟上限'};
+    const fl=a=>(a||[]).map(f=>FL[f]||esc(f)).join('、');
+    const SYK={ok:'ok',warn:'warn',hot:'bad'}[sy.state];
+    t.push(SYK?tile(SYK,'Pi 主機',sy.temp_c==null?'溫度未知':`${sy.temp_c} °C`,
+        [sy.now?.length?`⚠ 現在：${fl(sy.now)}`:'',sy.past?.length?`開機後曾：${fl(sy.past)}`:'',
+         !sy.now?.length&&!sy.past?.length&&sy.throttled!=null?'沒有降頻或低電壓':''].filter(Boolean).join('・'))
+      :tile('off','Pi 主機',sy.state==='unavailable'?'無法讀取':'未回報',sy.state==='unavailable'?'讀不到溫度與 vcgencmd（不是 Pi？）':'需要新版 node_pi.py'));
   }
   let g=null;
   if(gStale){

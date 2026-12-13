@@ -387,6 +387,76 @@ class Lcd:
 
 STATUS_HEARTBEAT_S = 10.0  # 狀態沒變也每 10 秒報一次，調度台才知道還活著
 
+# Pi 主機健康（#64）：CPU 溫度與 vcgencmd get_throttled 旗標
+THERMAL_PATH = "/sys/class/thermal/thermal_zone0/temp"
+SYSTEM_CACHE_S = 5.0       # vcgencmd 要開子行程，5 秒讀一次就夠
+TEMP_WARN_C = 70.0         # 黃色
+TEMP_HOT_C = 80.0          # 紅色；Pi 4 在 80°C 開始軟降頻、85°C 硬降頻
+THROTTLE_BITS = {0: "under_voltage", 1: "freq_capped", 2: "throttled", 3: "soft_temp_limit"}
+THROTTLE_PAST_SHIFT = 16   # 高 16 位元是「開機後發生過」
+
+
+def parse_throttled(text: str) -> int | None:
+    """`throttled=0x50005` → 0x50005；格式不對回 None。"""
+    _, _, v = text.strip().partition("=")
+    try:
+        return int(v, 16)
+    except ValueError:
+        return None
+
+
+def system_health(temp_c: float | None, throttled: int | None) -> dict:
+    """把溫度與 throttled 旗標整理成元件狀態：ok / warn / hot / unavailable。"""
+    now_flags = [n for b, n in THROTTLE_BITS.items() if throttled is not None and throttled >> b & 1]
+    past_flags = [n for b, n in THROTTLE_BITS.items()
+                  if throttled is not None and throttled >> (b + THROTTLE_PAST_SHIFT) & 1]
+    if temp_c is None and throttled is None:
+        state = "unavailable"
+    elif (temp_c is not None and temp_c >= TEMP_HOT_C) or now_flags:
+        state = "hot"
+    elif (temp_c is not None and temp_c >= TEMP_WARN_C) or past_flags:
+        state = "warn"
+    else:
+        state = "ok"
+    return {"state": state, "temp_c": None if temp_c is None else round(temp_c, 1),
+            "throttled": None if throttled is None else hex(throttled),
+            "now": now_flags, "past": past_flags}
+
+
+class SystemMonitor:
+    """讀 CPU 溫度與降頻旗標；讀不到就回 unavailable，絕不丟例外。"""
+
+    def __init__(self, thermal_path: str = THERMAL_PATH, throttled_cmd=("vcgencmd", "get_throttled"),
+                 cache_s: float = SYSTEM_CACHE_S, clock=time.monotonic):
+        self.thermal_path = thermal_path
+        self.throttled_cmd = throttled_cmd
+        self.cache_s = cache_s
+        self.clock = clock
+        self._cached: dict | None = None
+        self._at = 0.0
+
+    def read_temp(self) -> float | None:
+        try:
+            return int(Path(self.thermal_path).read_text().strip()) / 1000.0
+        except (OSError, ValueError):
+            return None
+
+    def read_throttled(self) -> int | None:
+        if not self.throttled_cmd:
+            return None
+        import subprocess
+        try:
+            r = subprocess.run(self.throttled_cmd, capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return parse_throttled(r.stdout) if r.returncode == 0 else None
+
+    def read(self) -> dict:
+        now = self.clock()
+        if self._cached is None or now - self._at >= self.cache_s:
+            self._cached, self._at = system_health(self.read_temp(), self.read_throttled()), now
+        return self._cached
+
 
 def post_status(api: str, token: str, bin_id: str, components: dict) -> bool:
     """元件狀態上報（#53）；失敗只記 debug，不影響量測。"""
@@ -454,7 +524,8 @@ class Node:
                  hx_scale: float | None = None, hx_offset: float | None = None,
                  lcd: Lcd | None = None, poster=None, gate_status_file: str = "",
                  commands: CommandClient | None = None, zero_band_g: float = ZERO_BAND_G,
-                 status_poster=None, scale_note: str | None = None):
+                 status_poster=None, scale_note: str | None = None,
+                 system: SystemMonitor | None = None):
         self.bin_id = bin_id
         self.depth_cm = depth_cm
         self.sonar = sonar
@@ -475,6 +546,7 @@ class Node:
         self.scale_note = scale_note        # 沒有秤時的原因：disabled | not_calibrated | init_failed
         self.scale_state = "ok" if scale is not None else (scale_note or "disabled")
         self.sonar_error: str | None = None
+        self.system = system                # Pi 主機溫度／降頻（#64）
         self._status_key = None
         self._status_at = 0.0
         self.lcd_text: tuple[str, str] | None = None   # 遠端自訂文字
@@ -562,6 +634,7 @@ class Node:
             "lcd": {"state": self.lcd.state if self.lcd is not None else "disabled",
                     "error": getattr(self.lcd, "error", None)},
             "node": {"depth_cm": self.depth_cm},
+            "system": self.system.read() if self.system is not None else {"state": "disabled"},
         }
 
     def report_status(self, dist, weight, blocked, now: float | None = None) -> None:
@@ -571,7 +644,8 @@ class Node:
         now = now or time.monotonic()
         comp = self.components(dist, weight, blocked)
         key = (comp["sonar"]["state"], comp["sonar"]["streak"] if comp["sonar"]["state"] != "ok" else 0,
-               blocked, comp["scale"]["state"], comp["lcd"]["state"])
+               blocked, comp["scale"]["state"], comp["lcd"]["state"],
+               comp["system"]["state"], tuple(comp["system"].get("now") or ()))
         if key == self._status_key and now - self._status_at < STATUS_HEARTBEAT_S:
             return
         self._status_key, self._status_at = key, now
@@ -777,6 +851,8 @@ def main(argv=None) -> int:
                 gate_status_file="" if a.dry else GATE_STATUS_FILE,
                 commands=CommandClient(a.api, a.token, a.bin) if a.token else None,
                 zero_band_g=a.zero_band_g, scale_note=scale_note,
+                # 筆電上讀不到 thermal／vcgencmd 會回 unavailable，不影響量測
+                system=SystemMonitor(throttled_cmd=() if a.dry else ("vcgencmd", "get_throttled")),
                 status_poster=(lambda comp: post_status(a.api, a.token, a.bin, comp)) if a.token else None)
     log.info("開始：bin=%s api=%s 桶深=%.1f cm 間隔=%.0f s 秤重=%s%s", a.bin, a.api, a.depth_cm,
              a.interval, "開" if scale else "關", "（dry）" if a.dry else "")
