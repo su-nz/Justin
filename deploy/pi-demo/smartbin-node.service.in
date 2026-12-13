@@ -1,4 +1,4 @@
-# Demo 感測節點（Pi 4，個人帳號＋repo checkout 版）。由 install-demo.sh 把 @USER@／@HOME@／@REPO@ 換掉後安裝，不要直接複製。
+# Demo 感測節點（Pi 4，個人帳號＋repo checkout 版）。由 install-demo.sh 代入帳號、家目錄與 repo 路徑後安裝，不要直接複製。
 # 正式版（smartbin 帳號、/opt/smartbin）見 edge/pi-demo/smartbin-node.service。
 # 下面是預設值，/etc/smartbin/node.env 有設就覆蓋（例如 DEPTH_CM=42）。
 [Unit]
