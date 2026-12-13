@@ -452,7 +452,7 @@ async function loadHistory(signal){
 
 // ---- 元件狀態（#53）
 const STALE_S=30;
-const OBJ={cup:'杯子',bottle:'瓶子',can:'鋁罐',paper:'紙',lunchbox:'便當盒',food:'食物',garbage_bag:'垃圾袋',hand:'手／人',litter:'垃圾',other:'其他物品'};
+const OBJ={cup:'杯子',bottle:'瓶子',can:'鋁罐',paper:'紙',lunchbox:'便當盒',food:'食物',scene:'背景物品',garbage_bag:'垃圾袋',hand:'手／人',litter:'垃圾',other:'其他物品'};
 const tile=(cls,title,main,sub)=>`<div class="tile ${cls}"><div class="h"><i></i>${title}</div><b>${main}</b>${sub?`<small>${sub}</small>`:''}</div>`;
 const agoS=t=>t==null?'-':ago(t);
 function renderStatus(st){
