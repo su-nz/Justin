@@ -1,0 +1,21 @@
+# Demo 感測節點（Pi 4，個人帳號＋repo checkout 版）。由 install-demo.sh 代入帳號、家目錄與 repo 路徑後安裝，不要直接複製。
+# 正式版（smartbin 帳號、/opt/smartbin）見 edge/pi-demo/smartbin-node.service。
+# 下面是預設值，/etc/smartbin/node.env 有設就覆蓋（例如 DEPTH_CM=42）。
+[Unit]
+Description=Smart Bin sensor node (demo)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Environment=DEPTH_CM=30 LCD_ADDR=0x3f INTERVAL=1 NODE_ARGS=--fast
+EnvironmentFile=/etc/smartbin/node.env
+# NODE_ARGS 不加大括號：systemd 才會依空白拆成多個參數
+ExecStart=/usr/bin/python3 @REPO@/edge/pi-demo/node_pi.py --lcd-addr ${LCD_ADDR} --depth-cm ${DEPTH_CM} --interval ${INTERVAL} $NODE_ARGS
+# lgpio 會在目前目錄建立通知管線（#31），要可寫
+WorkingDirectory=@HOME@
+User=@USER@
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

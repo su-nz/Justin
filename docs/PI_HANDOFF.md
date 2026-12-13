@@ -60,7 +60,7 @@ cloudflared.service（tunnel token 安裝，開機自動）
 ```
 
 - 注意：`--depth-cm 30` 是暫時值。**黑桶裝好後，要量感測器到桶底的實際距離**，並同步修改後端 NTNU-01 的 `depth_mm`（重新 `POST /api/bins` 會換 token，也要更新 node.env）。
-- repo 裡的 `edge/pi-demo/smartbin-node.service`（#31）是 `smartbin` 帳號＋`/opt/smartbin` 的正式版；Pi 目前用的是上面這份手寫版，兩者可以並存。
+- repo 裡的 `edge/pi-demo/smartbin-node.service`（#31）是 `smartbin` 帳號＋`/opt/smartbin` 的正式版；Demo 機用的版本已收進 `deploy/pi-demo/`（#63），用 `deploy/pi-demo/install-demo.sh --check` 比對、`install-demo.sh` 安裝（見 `deploy/DEMO.md` 第 5 步）。
 
 ## 5. 目前功能（main 上都已合併）
 

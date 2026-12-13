@@ -1,0 +1,20 @@
+# Demo 視覺閘門（劇本／相機模式由 run-gate.sh 切換）。由 install-demo.sh 代入帳號、家目錄與 repo 路徑後安裝。
+# 預設值可在 /etc/smartbin/node.env 覆蓋：GATE_CAMERA、GATE_ARGS（例如擋板角度）、GATE_MODEL、GATE_SCENARIO。
+# 伺服、LED、相機同時只能有一支程式使用：手動測硬體前先 systemctl stop 這個服務。
+[Unit]
+Description=Smart Bin gate demo loop
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+# USB 相機編號會變，用 by-id 固定路徑（v4l2-ctl --list-devices / ls /dev/v4l/by-id 查）
+Environment="GATE_CAMERA=/dev/v4l/by-id/usb-_AIRHUG_02_20220331-video-index0" "GATE_ARGS=--open-angle 90 --close-angle 0"
+EnvironmentFile=/etc/smartbin/node.env
+ExecStart=@REPO@/edge/vision-gate/run-gate.sh $GATE_ARGS
+WorkingDirectory=@HOME@
+User=@USER@
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

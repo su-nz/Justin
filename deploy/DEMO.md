@@ -75,6 +75,23 @@ curl --fail-with-body --silent --show-error "$PUBLIC_URL/api/bins"
 
 啟用 `FULL_WEIGHT_G=1000` 時，第二次 `/api/bins` 回應中 NTNU-01 應是 `full` 且重量為 `1200`。若要確認 HX711 缺值不沿用舊重量，接著送出不含 `weight_g` 的低滿度資料（例如 `3%`），桶不應再因先前重量判滿。`POST /api/telemetry` 成功時回應 HTTP 204。重新載入 `$PUBLIC_URL/`，確認地圖顯示 NTNU-01。健康檢查、桶清單和地圖均應使用 HTTPS 公開網址。
 
+## 5. Pi 感測與閘門服務（Demo 機）
+
+Demo 機用個人帳號直接跑 repo checkout（例如 `~/Justin`），服務檔範本在 `deploy/pi-demo/`（#63）。預設值和 smrtbin 實際使用的一致：LCD `0x3f`、`--interval 1 --fast`、相機用 `/dev/v4l/by-id/` 固定路徑、擋板 `--open-angle 90 --close-angle 0`；都可以在 `/etc/smartbin/node.env` 覆蓋（見 `node.env.example`）。
+
+```bash
+cd ~/Justin
+deploy/pi-demo/install-demo.sh --check       # 先看和已安裝版本的差異，不改任何東西
+deploy/pi-demo/install-demo.sh               # 安裝並 enable smartbin-node；舊服務檔會先備份成 .bak-時間
+deploy/pi-demo/install-demo.sh --with-gate   # 閘門也開機自動啟動
+sudo nano /etc/smartbin/node.env             # 第一次安裝：填 DEVICE_TOKEN、HX711_OFFSET、HX711_SCALE
+sudo systemctl restart smartbin-node smartbin-gate-demo
+```
+
+- `node.env` 已存在時腳本不會改它，也不會印出內容；`--check` 只列出缺少的變數名稱。
+- 帳號要在 `gpio`、`i2c`、`video` 群組（GPIO、LCD、`vcgencmd`），腳本會提醒。
+- 不在範圍內：Docker 後端（上面第 2 步）、`cloudflared`（用 Cloudflare Tunnel token 安裝）、`~/yolo11n.onnx` 模型。
+
 ## 維護
 
 - 查看服務：`docker compose -f docker-compose.demo.yml ps`；查看日誌：`docker compose -f docker-compose.demo.yml logs --tail=100 backend`。
