@@ -938,3 +938,29 @@ def test_backend_validates_servo_commands(tmp_path, monkeypatch):
         for bad in ({}, {"open_angle": 200}, {"min_pulse_ms": 0.1}, {"settle_s": 5}, {"hold": "yes"},
                     {"min_pulse_ms": 1.2, "max_pulse_ms": 1.9}):
             assert post("servo_config", bad).status_code == 422, bad
+
+
+def test_onnx_detector_reopens_camera_after_repeated_failures():
+    det = gate.OnnxDetector.__new__(gate.OnnxDetector)          # 不載入模型，只測重連
+    opened = []
+
+    class Cap:
+        def __init__(self, src, good=False):
+            self.good = good
+            opened.append(src)
+        def read(self):
+            return (True, "frame") if self.good else (False, None)
+        def isOpened(self):
+            return True
+        def release(self):
+            pass
+
+    det.cv2 = SimpleNamespace(VideoCapture=lambda src: Cap(src, good=True))
+    det.cam_index, det.fails, det.cap = "/dev/v4l/by-id/cam", 0, Cap("/dev/v4l/by-id/cam")
+    for _ in range(gate.OnnxDetector.REOPEN_AFTER - 1):
+        assert det.detect() is gate.FRAME_UNAVAILABLE
+    assert opened == ["/dev/v4l/by-id/cam"]                     # 還沒到門檻，不重開
+    assert det.detect() is gate.FRAME_UNAVAILABLE
+    assert opened == ["/dev/v4l/by-id/cam", "/dev/v4l/by-id/cam"] and det.cap.good
+    det.sess = SimpleNamespace(run=lambda *a, **k: None)
+    assert det.cap.read()[0] is True and det.fails == gate.OnnxDetector.REOPEN_AFTER
