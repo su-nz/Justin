@@ -21,6 +21,7 @@
   #reload{padding:5px 10px;font-size:13px}
   #reload.spin{opacity:.6}
   button{font:inherit;padding:7px 12px;border:0;border-radius:8px;background:var(--g);color:#fff;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5;cursor:not-allowed}
   button.ghost{background:var(--soft);color:var(--fg)}
   header button.ghost{background:rgba(255,255,255,.14);color:#fff}
 
@@ -468,25 +469,45 @@ function renderStatus(st){
   renderVision(g);
 }
 // ---- 即時照片（#56）：調度台按了才傳，5 分鐘自動停；照片只在伺服器記憶體
-let snapActive=false, snapUrl=null, snapTs=0;
+// #67：開啟時用獨立計時器約每 300 ms 抓一次，只換 <image>，不重畫整張圖；看不到畫面時寫出原因
+let snapActive=false, snapUrl=null, snapTs=0, snapFrames=[], snapTimer=null, lastGate=null;
+const SNAP_POLL_MS=300;
 function renderSnapUi(g){
   const s=g?.snapshot||{}, btn=document.getElementById('snap-btn'), note=document.getElementById('vis-note');
   snapActive=!!s.active;
-  btn.hidden=!g||g.mode!=='onnx';
+  const why=!g?'閘門未回報：在 Pi 上啟動 smartbin-gate-demo 服務後才有畫面'
+    :g.mode!=='onnx'?'目前是劇本模式，沒有相機畫面：先按下方「相機即時辨識」':'';
+  btn.disabled=!!why;
   btn.textContent=snapActive?'⏹ 停止傳照片':'📷 開始傳即時照片';
   btn.dataset.on=snapActive?'0':'1';
-  note.textContent=snapActive?`即時照片（低畫質，${s.until?Math.max(0,Math.round((s.until-Date.now()/1000)/60)):0} 分鐘後自動停止）＋辨識框`
-    :g&&g.mode!=='onnx'?'相機辨識示意圖（劇本模式沒有照片）':'相機辨識示意圖：只顯示辨識結果，不傳影像';
-  if(!snapActive&&snapUrl){URL.revokeObjectURL(snapUrl); snapUrl=null}
+  if(snapActive){
+    const now=Date.now(); snapFrames=snapFrames.filter(t=>now-t<3000);
+    const shown=snapFrames.length/3, min=s.until?Math.max(0,Math.round((s.until-now/1000)/60)):0;
+    note.textContent=`即時畫面 ${snapUrl?`約 ${shown.toFixed(1)} 張／秒`:'等待第一張…'}（Pi 每秒傳 ${s.rate??s.fps??'-'} 張，${min} 分鐘後自動停止）＋辨識框`;
+  }else note.textContent=why||'相機辨識示意圖：只顯示辨識結果；按下按鈕看即時畫面';
+  if(!snapActive&&snapUrl){URL.revokeObjectURL(snapUrl); snapUrl=null; snapTs=0}
+  if(snapActive&&!snapTimer) snapLoop();
 }
 async function loadSnapshot(signal){
-  if(!snapActive||!histBin) return;
+  if(!snapActive||!histBin) return false;
   const r=await fetch(`/api/bins/${encodeURIComponent(histBin)}/snapshot`,{headers:H,signal,cache:'no-store'});
-  if(!r.ok||signal?.aborted) return;
-  const ts=+r.headers.get('X-Snapshot-Ts')||0; if(ts&&ts===snapTs) return;
+  if(!r.ok||signal?.aborted) return false;
+  const ts=+r.headers.get('X-Snapshot-Ts')||0; if(ts&&ts===snapTs) return false;
   const url=URL.createObjectURL(await r.blob());
   if(snapUrl) URL.revokeObjectURL(snapUrl);
-  snapUrl=url; snapTs=ts;
+  snapUrl=url; snapTs=ts; snapFrames.push(Date.now());
+  const img=document.getElementById('snap-img');
+  if(img) img.setAttribute('href',url); else renderVision(lastGate);
+  return true;
+}
+async function snapLoop(){
+  snapTimer=null;
+  if(!snapActive) return;
+  if(!document.hidden){
+    const c=new AbortController(), to=setTimeout(()=>c.abort(),5000);
+    await loadSnapshot(c.signal).catch(()=>{}); clearTimeout(to);
+  }
+  if(snapActive&&!snapTimer) snapTimer=setTimeout(snapLoop,SNAP_POLL_MS);
 }
 document.getElementById('snap-btn').onclick=async e=>{
   const btn=e.currentTarget, on=btn.dataset.on==='1';
@@ -499,13 +520,14 @@ document.getElementById('snap-btn').onclick=async e=>{
   clearInterval(cmdPoll); let n=0; loadCommands(); cmdPoll=setInterval(()=>{loadCommands(); if(++n>=15) clearInterval(cmdPoll)},1000);
 };
 function renderVision(g){
+  lastGate=g;
   renderSnapUi(g);
   const svg=document.getElementById('vis'), list=document.getElementById('vis-list'), age=document.getElementById('vis-age');
   const R=(b,stroke,dash,fill)=>`<rect x="${b[0]*400}" y="${b[1]*300}" width="${(b[2]-b[0])*400}" height="${(b[3]-b[1])*300}" fill="${fill||'none'}" stroke="${stroke}" stroke-width="2" ${dash?'stroke-dasharray="6 4"':''} rx="3"/>`;
   if(!g){svg.innerHTML='<text x="200" y="155" fill="#94a3b8" font-size="14" text-anchor="middle">閘門未回報</text>';list.innerHTML='';age.textContent='';return}
   const d=g.detections||{}, items=d.items||[];
   const col=c=>c==='garbage_bag'||c==='other'?'#f87171':c==='hand'?'#fbbf24':'#4ade80';
-  let h=snapActive&&snapUrl?`<image href="${snapUrl}" x="0" y="0" width="400" height="300" preserveAspectRatio="none"/>`:'';
+  let h=snapActive&&snapUrl?`<image id="snap-img" href="${snapUrl}" x="0" y="0" width="400" height="300" preserveAspectRatio="none"/>`:'';
   if(d.ground_roi) h+=R(d.ground_roi,'#64748b',true,'rgba(100,116,139,.12)')+`<text x="${d.ground_roi[0]*400+6}" y="${d.ground_roi[3]*300-6}" fill="#94a3b8" font-size="12">地面</text>`;
   if(d.slot_roi) h+=R(d.slot_roi,'#38bdf8',true,'rgba(56,189,248,.1)')+`<text x="${d.slot_roi[0]*400+4}" y="${d.slot_roi[1]*300+14}" fill="#7dd3fc" font-size="12">投入口</text>`;
   items.forEach(it=>{const b=it.box;h+=R(b,col(it.cls))+
@@ -574,7 +596,6 @@ async function refresh(){
   if(b.value){renderKpis(b.value, e.value??0); renderFocus(); lastOk=Date.now()}
   if(!controller.signal.aborted) await loadHistory(controller.signal).catch(()=>{});
   if(!controller.signal.aborted) await loadCommands(controller.signal).catch(()=>{});
-  if(!controller.signal.aborted) await loadSnapshot(controller.signal).catch(()=>{});
   if(!controller.signal.aborted) await loadStatus(controller.signal).catch(()=>{});
   clearTimeout(timeout);
   if(poll===controller) poll=null;

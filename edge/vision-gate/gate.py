@@ -28,6 +28,15 @@ log = logging.getLogger("gate")
 
 
 # ----------------------------------------------------------------------------- config
+def _envf(name: str, default: float) -> float:
+    """數字型環境變數；沒設或格式錯就用預設值（寫錯不能讓閘門起不來）。"""
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        log.warning("環境變數 %s=%r 不是數字，改用 %s", name, os.environ.get(name), default)
+        return default
+
+
 @dataclass
 class Cfg:
     api: str = os.environ.get("SMARTBIN_API", "http://localhost:8000")
@@ -71,10 +80,12 @@ class Cfg:
     # 遠端控制（#41）
     command_period_s: float = 2.0
     status_period_s: float = 2.0    # 元件狀態上報間隔（#53）
-    # 即時照片（#56）：調度台按了才傳，5 分鐘自動停；低畫質，後端只放記憶體
+    # 即時照片（#56）：調度台按了才傳，5 分鐘自動停；後端只放記憶體
+    # #67：獨立執行緒上傳，預設每秒 3 張、寬 480（約 20–30 KB／張）
     snapshot_s: float = 300.0
-    snapshot_width: int = 320
-    snapshot_quality: int = 50
+    snapshot_fps: float = _envf("GATE_SNAPSHOT_FPS", 3.0)
+    snapshot_width: int = int(_envf("GATE_SNAPSHOT_WIDTH", 480))
+    snapshot_quality: int = int(_envf("GATE_SNAPSHOT_QUALITY", 60))
     manual_open_s: float = 10.0
     mode_file: str = os.environ.get("GATE_MODE_FILE", "/tmp/smartbin-gate-mode")  # run-gate.sh 依此選模式
 
@@ -217,6 +228,7 @@ class OnnxDetector:
         ok, frame = self.cap.read()
         if ok:
             self.last_frame = frame  # 調度台開啟即時照片時才會被編碼上傳（#56）
+            self.frame_no = getattr(self, "frame_no", 0) + 1  # 即時照片只傳新畫面（#67）
         if not ok:
             return FRAME_UNAVAILABLE
         import numpy as np
@@ -436,21 +448,30 @@ class CommandPoller(threading.Thread):
             time.sleep(self.cfg.command_period_s)
 
 
+SNAPSHOT_LIMIT = 75 * 1024   # 後端上限 80 KB，留一點空間
+
+
 def encode_snapshot(frame, width: int = 320, quality: int = 50) -> bytes | None:
-    """縮成寬 width 的低畫質 JPEG；失敗回 None。"""
+    """縮成寬 width 的 JPEG；太大就降低品質重編（畫面很雜時），失敗回 None。"""
     try:
         import cv2
         h, w = frame.shape[:2]
-        small = cv2.resize(frame, (width, max(1, round(h * width / w))), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-        return buf.tobytes() if ok else None
+        if w > width:
+            frame = cv2.resize(frame, (width, max(1, round(h * width / w))), interpolation=cv2.INTER_AREA)
+        for q in (quality, 40, 25):
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+            if not ok:
+                return None
+            if len(buf) <= SNAPSHOT_LIMIT:
+                return buf.tobytes()
+        return None
     except Exception as e:
         log.debug("snapshot encode failed: %s", e)
         return None
 
 
 class StatusReporter(threading.Thread):
-    """每 2 秒把閘門元件狀態（模式、相機、擋板、最後辨識結果）報給後端（#53）。只有文字與座標，不傳影像。"""
+    """每 2 秒把閘門元件狀態（模式、相機、擋板、最後辨識結果）報給後端（#53）。只有文字與座標，影像由 SnapshotSender 傳。"""
 
     def __init__(self, cfg: Cfg, gate: "Gate"):
         super().__init__(daemon=True)
@@ -469,13 +490,35 @@ class StatusReporter(threading.Thread):
             log.debug("status not sent: %s", e)
             return False
 
+    def run(self):
+        while True:
+            self.post()
+            time.sleep(self.cfg.status_period_s)
+
+
+class SnapshotSender(threading.Thread):
+    """即時照片（#56／#67）：調度台開啟、而且是相機模式時，每秒上傳 snapshot_fps 張新畫面。
+
+    和元件狀態分開，不會被狀態上報拖慢；同一張畫面不重傳；沒開啟時只睡覺，不編碼也不連線。
+    """
+
+    def __init__(self, cfg: Cfg, gate: "Gate"):
+        super().__init__(daemon=True)
+        self.cfg, self.gate = cfg, gate
+        self.last_frame_key = None
+        self.sent = 0
+        self.window = (time.monotonic(), 0)   # 算實際張數／秒
+
     def post_snapshot(self) -> bool:
-        """調度台開啟即時照片、而且是相機模式時，上傳一張低畫質照片（#56）。"""
         g = self.gate
         if g.stopping or time.time() >= g.snapshot_until:
             return False
-        frame = getattr(g.detector, "last_frame", None)
+        det = g.detector
+        frame = getattr(det, "last_frame", None)
         if frame is None:
+            return False
+        key = getattr(det, "frame_no", None) or id(frame)
+        if key == self.last_frame_key:      # 相機還沒有新畫面
             return False
         jpg = encode_snapshot(frame, self.cfg.snapshot_width, self.cfg.snapshot_quality)
         if jpg is None:
@@ -484,16 +527,30 @@ class StatusReporter(threading.Thread):
         try:
             r = httpx.post(f"{self.cfg.api}/api/device/snapshot", timeout=5, params={"bin_id": self.cfg.bin_id},
                            content=jpg, headers={"X-Device-Token": self.cfg.token, "Content-Type": "image/jpeg"})
-            return r.status_code < 300
         except httpx.HTTPError as e:
             log.debug("snapshot not sent: %s", e)
             return False
+        if r.status_code >= 300:
+            return False
+        self.last_frame_key = key
+        self.sent += 1
+        t0, n0 = self.window
+        now = time.monotonic()
+        if now - t0 >= 5:
+            g.snapshot_rate = round((self.sent - n0) / (now - t0), 1)
+            self.window = (now, self.sent)
+        return True
 
     def run(self):
+        period = 1 / max(self.cfg.snapshot_fps, 0.2)
         while True:
-            self.post()
-            self.post_snapshot()
-            time.sleep(self.cfg.status_period_s)
+            t0 = time.monotonic()
+            if time.time() < self.gate.snapshot_until:
+                self.post_snapshot()
+                time.sleep(max(0.02, period - (time.monotonic() - t0)))
+            else:
+                self.gate.snapshot_rate = None
+                time.sleep(0.5)
 
 
 # ----------------------------------------------------------------------------- main logic
@@ -509,6 +566,7 @@ class Gate:
         self.stopping = False
         self.detector = None        # 主程式設定；即時照片從這裡拿最後一張畫面
         self.snapshot_until = 0.0
+        self.snapshot_rate: float | None = None   # 實際上傳張數／秒（#67），SnapshotSender 更新
         self.policy = self._load_policy()   # auto | force_open | force_lock（#55）
         self.reason = "等待投入"             # 目前判斷原因，給調度台看
         if self.policy == "force_open":      # 換模式重開後立刻套用保留的策略
@@ -569,6 +627,7 @@ class Gate:
             "detections": {"items": self.last_dets, "ts": self.last_dets_ts,
                            "slot_roi": list(c.slot_roi), "ground_roi": list(c.ground_roi)},
             "snapshot": {"active": time.time() < self.snapshot_until, "until": self.snapshot_until or None,
+                         "fps": self.cfg.snapshot_fps, "rate": self.snapshot_rate,
                          "supported": hasattr(self.detector, "last_frame") or isinstance(self.detector, OnnxDetector)},
             "last_action": None if self.last_action is None else {"what": self.last_action[0], "ts": self.last_action[1]},
         }
@@ -807,6 +866,7 @@ def main(argv=None):
             gate.reporter = CommandPoller(cfg, gate)
             gate.reporter.start()
             StatusReporter(cfg, gate).start()
+            SnapshotSender(cfg, gate).start()
     gate.mode = a.backend
     gate.detector = det
     if a.backend == "mock":
