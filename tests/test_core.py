@@ -1016,5 +1016,64 @@ def test_hand_open_disabled_by_default(tmp_path):
 
 def test_coco_maps_common_trash():
     assert gate.coco_to_gate("banana") == "food" and gate.coco_to_gate("bowl") == "lunchbox"
-    assert gate.coco_to_gate("book") == "paper" and gate.coco_to_gate("microwave") == "other"
+    assert gate.coco_to_gate("book") == "paper" and gate.coco_to_gate("cell phone") == "other"
     assert "food" in gate.Cfg().small
+
+
+def _held_gate(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    cfg.held_mode, cfg.item_conf, cfg.slot_roi = True, 0.25, (0.0, 0.0, 1.0, 0.5)
+    return cfg, act, g
+
+
+HAND = ("hand", 0.85, (0.4, 0.05, 0.8, 0.45))
+
+
+def test_held_mode_opens_for_hand_even_without_item(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    g.step([HAND], 0)
+    assert not act.is_open                                   # 要連續 confirm_frames 幀
+    g.step([HAND], 0.3)
+    assert act.is_open and g.reason == "開門：手上拿著東西"
+    g.step([], 10)
+    assert not act.is_open
+
+
+def test_held_mode_rejects_big_held_object_but_ignores_background(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    board = ("scene", 0.24, (0.0, 0.0, 1.0, 0.46))           # 白板被認成 sink → scene，忽略
+    far_big = ("other", 0.6, (0.0, 0.0, 0.3, 0.45))           # 背景大物體，沒有被手拿著
+    g.step([HAND, board, far_big], 0); g.step([HAND, board, far_big], 0.3)
+    assert act.is_open                                        # 背景不影響
+    g.step([], 10)
+    held_big = ("other", 0.3, (0.3, 0.0, 0.75, 0.45))         # 手上拿的東西佔投入口 >35%
+    g.step([HAND, held_big], 20); g.step([HAND, held_big], 20.3)
+    assert not act.is_open and g.reason == "拒收：手上的其他物品太大"
+    held_small = ("other", 0.3, (0.38, 0.1, 0.45, 0.2))      # 手上的小東西（例如被認成手機）
+    g.step([HAND, held_small], 30); g.step([HAND, held_small], 30.3)
+    assert act.is_open
+
+
+def test_held_mode_bag_always_rejected(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    bag = ("garbage_bag", 0.6, (0.42, 0.1, 0.5, 0.2))
+    g.step([HAND, bag], 0); g.step([HAND, bag], 0.3)
+    assert not act.is_open and g.reason == "拒收：垃圾袋"
+
+
+def test_held_mode_respects_bin_full_lock(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    g.bin_full = True
+    n = []
+    act.reject = lambda: n.append(1)
+    for t in (0, 0.3, 0.6, 0.9):
+        g.step([HAND], t)
+    assert not act.is_open and len(n) == 1
+
+
+def test_held_mode_ignores_items_without_hand(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    shelf_bottle = ("bottle", 0.3, (0.1, 0.1, 0.15, 0.25))   # 背景架子上的瓶子，沒有手
+    for t in (0, 0.3, 0.6):
+        g.step([shelf_bottle], t)
+    assert not act.is_open

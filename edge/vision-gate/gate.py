@@ -105,6 +105,8 @@ class Cfg:
     item_conf: float | None = (lambda v: v if 0 < v <= 1 else None)(_envf("GATE_ITEM_CONF", -1))  # None = 跟 conf 一樣
     # #76：投入口有手連續這麼多秒就開門（模型認不出手上的東西時的保底）；0 = 關閉
     hand_open_s: float = max(0.0, _envf("GATE_HAND_OPEN_S", 0))
+    # #78：手拿著的東西就是垃圾，只檢查大小（COCO 認不準垃圾種類，但手很穩）；預設關閉
+    held_mode: bool = os.environ.get("GATE_HELD_MODE", "0") == "1"
     confirm_frames: int = 2         # 連續 N 幀一致才動作（Challenge 3：假警報）
     open_s: float = 4.0
     ground_period_s: float = 60.0
@@ -232,6 +234,11 @@ def load_vision_file(cfg: Cfg) -> dict:
 
 
 # ----------------------------------------------------------------------------- geometry
+def touches(a, b, margin: float = 0.03) -> bool:
+    """兩個框相交或幾乎相連（手上拿的東西框常和手框只差一點）。"""
+    return not (a[2] + margin < b[0] or b[2] + margin < a[0] or a[3] + margin < b[1] or b[3] + margin < a[1])
+
+
 def inside(box, roi) -> float:
     """box 與 roi 交集面積 / box 面積。box、roi 皆為正規化 (x0,y0,x1,y1)。"""
     ix0, iy0 = max(box[0], roi[0]), max(box[1], roi[1])
@@ -275,6 +282,9 @@ COCO_TO_GATE = {
     "cup": "cup", "wine glass": "cup", "bottle": "bottle",
     "bowl": "lunchbox", "book": "paper",                                      # #76：常見垃圾
     **{n: "food" for n in ("banana", "apple", "orange", "sandwich", "donut", "cake", "hot dog", "pizza")},
+    # #78：場景裡的家具、家電、桌面（白板常被認成 sink）一律忽略，不算過大物品也不算垃圾
+    **{n: "scene" for n in ("sink", "dining table", "microwave", "oven", "toaster", "refrigerator", "tv", "laptop",
+                            "keyboard", "mouse", "chair", "couch", "bed", "toilet", "bench", "potted plant", "clock")},
     "person": "hand",                                                         # 有人在投入口就不關閘
     "handbag": "garbage_bag", "backpack": "garbage_bag", "suitcase": "garbage_bag",  # 袋狀物直接拒收
 }
@@ -767,6 +777,8 @@ class Gate:
         self.small_streak = self.reject_streak = self.ground_streak = 0
         self.hand_since: float | None = None   # 投入口開始有手的時間（#76 有手保底開門）
         self.hand_rejected = False
+        self.held_streak = 0          # 連續幾幀「手拿著東西、沒有過大」（#78）
+        self.held_big: list = []
         self.open_until = 0.0
         self.last_reject = self.last_ground = -1e9
         self.next_ground = 0.0
@@ -799,7 +811,7 @@ class Gate:
         self._servo_base = servo_settings(cfg)   # 「恢復預設」回到的值；main 會換成服務參數套用後的值
 
     POLICIES = ("auto", "force_open", "force_lock")
-    LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒", "food": "食物",
+    LABEL = {"cup": "杯子", "bottle": "瓶子", "can": "鋁罐", "paper": "紙", "lunchbox": "便當盒", "food": "食物", "scene": "背景物品",
              "garbage_bag": "垃圾袋", "hand": "手／人", "litter": "垃圾", "other": "其他物品"}
 
     def _load_policy(self) -> str:
@@ -1040,6 +1052,7 @@ class Gate:
         # 物體大半在投入口內，或投入口大半被物體蓋住（貼近鏡頭的大袋框會比 ROI 大很多）
         # 可投物品用 item_conf，其他（手、垃圾袋、不認得的東西）用 conf（#76）
         item_thr = item_threshold(c)
+        dets = [d for d in dets if d[0] != "scene"]          # 背景家具／桌面不參與判斷（#78）
         slot = [d for d in dets if d[1] >= (item_thr if d[0] in c.small else c.conf)
                 and (inside(d[2], c.slot_roi) > 0.5 or inside(c.slot_roi, d[2]) > 0.5)]
 
@@ -1051,8 +1064,22 @@ class Gate:
         self.hand_since = (self.hand_since if self.hand_since is not None else now) if hand else None
         if not hand:
             self.hand_rejected = False
-        # 有手保底（#76）：手在投入口停夠久、沒有過大物品 → 視為正在投入
-        hand_throw = bool(c.hand_open_s and hand and not big and now - self.hand_since >= c.hand_open_s)
+        # 手拿著的東西＝垃圾，只檢查大小（#78）：拒收只看包包類和「手上拿的東西」太大，不看背景
+        held_big: list = []
+        if c.held_mode:
+            hboxes = [d[2] for d in slot if d[0] in c.no_close]
+            held = [d for d in dets if d[0] not in c.no_close and d[1] >= item_thr
+                    and any(touches(d[2], hb) for hb in hboxes)]
+            held_big = [d for d in held if d[0] in c.bag or area_ratio(d[2], c.slot_roi) > c.max_item_area]
+            big = [d for d in slot if d[0] in c.bag] + [d for d in held_big if not (d in slot and d[0] in c.bag)]
+            # 丟垃圾一定是手拿進來：沒有手就不靠「看到小東西」開門，背景像瓶子的東西才不會誤開
+            small = [d for d in small if d not in big] if hand else []
+        self.held_big = held_big
+        held_throw = bool(c.held_mode and hand and not big)
+        self.held_streak = self.held_streak + 1 if held_throw else 0
+        # 有手保底（#76）：手在投入口停夠久、沒有過大物品 → 視為正在投入；#78 模式下連續 confirm_frames 幀就算
+        hand_throw = bool((c.hand_open_s and hand and not big and now - self.hand_since >= c.hand_open_s)
+                          or self.held_streak >= c.confirm_frames)
 
         self.reject_streak = self.reject_streak + 1 if big else 0
         self.small_streak = self.small_streak + 1 if small and not big else 0
@@ -1110,7 +1137,9 @@ class Gate:
         c, name = self.cfg, lambda d: self.LABEL.get(d[0], d[0])
         if big and self.reject_streak >= c.confirm_frames:
             d = max(big, key=lambda x: x[1])
-            return f"拒收：{'垃圾袋' if d[0] in c.bag else name(d) + '太大'}"
+            if d[0] in c.bag:
+                return "拒收：垃圾袋"
+            return f"拒收：手上的{name(d)}太大" if d in self.held_big else f"拒收：{name(d)}太大"
         if lock:
             return f"{lock}：看到{name(small[0])}也不收" if small else lock
         if self.act.is_open:
@@ -1118,6 +1147,8 @@ class Gate:
                 return "投入口有手，暫不關門"
             if small:
                 return f"開門：看到{name(small[0])}"
+            if hand and c.held_mode:
+                return "開門：手上拿著東西"
             if hand and c.hand_open_s:
                 return "開門：投入口有手，正在投入"
             return f"開啟中，{max(0, self.open_until - now):.0f} 秒後關門"
