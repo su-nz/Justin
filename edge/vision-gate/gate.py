@@ -21,6 +21,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,6 +108,10 @@ class Cfg:
     hand_open_s: float = max(0.0, _envf("GATE_HAND_OPEN_S", 0))
     # #78：手拿著的東西就是垃圾，只檢查大小（COCO 認不準垃圾種類，但手很穩）；預設關閉
     held_mode: bool = os.environ.get("GATE_HELD_MODE", "0") == "1"
+    # #82：拿著模式要「手上真的有東西」且「手停一下」才開，空手晃過不開
+    held_need: int = max(1, int(_envf("GATE_HELD_NEED", 2)))        # 最近 held_window 幀裡至少幾幀看到手上的東西
+    held_window: int = max(1, int(_envf("GATE_HELD_WINDOW", 8)))
+    held_dwell_s: float = max(0.0, _envf("GATE_HELD_DWELL_S", 0.6))  # 手連續在投入口多久（晃過去通常不到 0.3 秒）
     confirm_frames: int = 2         # 連續 N 幀一致才動作（Challenge 3：假警報）
     open_s: float = 4.0
     ground_period_s: float = 60.0
@@ -778,6 +783,7 @@ class Gate:
         self.hand_since: float | None = None   # 投入口開始有手的時間（#76 有手保底開門）
         self.hand_rejected = False
         self.held_streak = 0          # 連續幾幀「手拿著東西、沒有過大」（#78）
+        self.held_seen: deque = deque()   # 手在投入口期間，每幀有沒有看到手上的東西（#82）
         self.held_big: list = []
         self.open_until = 0.0
         self.last_reject = self.last_ground = -1e9
@@ -1074,12 +1080,21 @@ class Gate:
             big = [d for d in slot if d[0] in c.bag] + [d for d in held_big if not (d in slot and d[0] in c.bag)]
             # 丟垃圾一定是手拿進來：沒有手就不靠「看到小東西」開門，背景像瓶子的東西才不會誤開
             small = [d for d in small if d not in big] if hand else []
+            # #82：空手不算。COCO 會漏認手上的東西，所以看最近幾幀有沒有出現過，不要求每幀都有
+            if hand:
+                self.held_seen.append(any(d not in held_big for d in held))
+                while len(self.held_seen) > c.held_window:
+                    self.held_seen.popleft()
+            else:
+                self.held_seen.clear()
         self.held_big = held_big
-        held_throw = bool(c.held_mode and hand and not big)
+        held_throw = bool(c.held_mode and hand and not big and sum(self.held_seen) >= c.held_need
+                          and now - self.hand_since >= c.held_dwell_s)
         self.held_streak = self.held_streak + 1 if held_throw else 0
-        # 有手保底（#76）：手在投入口停夠久、沒有過大物品 → 視為正在投入；#78 模式下連續 confirm_frames 幀就算
+        # 有手保底（#76）：手在投入口停夠久、沒有過大物品 → 視為正在投入
+        # #78 拿著模式（#82 起）：手上有東西、手停夠久就算
         hand_throw = bool((c.hand_open_s and hand and not big and now - self.hand_since >= c.hand_open_s)
-                          or self.held_streak >= c.confirm_frames)
+                          or held_throw)
 
         self.reject_streak = self.reject_streak + 1 if big else 0
         self.small_streak = self.small_streak + 1 if small and not big else 0
@@ -1153,6 +1168,10 @@ class Gate:
                 return "開門：投入口有手，正在投入"
             return f"開啟中，{max(0, self.open_until - now):.0f} 秒後關門"
         if small or big:
+            return "確認中…"
+        if hand and c.held_mode:
+            if not any(self.held_seen):
+                return "投入口有手，但手上沒看到東西"
             return "確認中…"
         seen = [d for d in dets if d[1] >= c.conf and d not in slot]
         others = [d for d in slot if d[0] not in c.small and d[0] not in c.no_close]

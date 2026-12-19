@@ -1029,13 +1029,43 @@ def _held_gate(tmp_path):
 HAND = ("hand", 0.85, (0.4, 0.05, 0.8, 0.45))
 
 
-def test_held_mode_opens_for_hand_even_without_item(tmp_path):
+CAN = ("other", 0.3, (0.5, 0.1, 0.6, 0.25))                 # 手上的小東西（COCO 認不出種類）
+
+
+def test_held_mode_does_not_open_for_empty_hand(tmp_path):
     cfg, act, g = _held_gate(tmp_path)
-    g.step([HAND], 0)
-    assert not act.is_open                                   # 要連續 confirm_frames 幀
-    g.step([HAND], 0.3)
+    for t in (0, 0.15, 0.3):                                  # 空手晃過去
+        g.step([HAND], t)
+    g.step([], 0.45)
+    assert not act.is_open
+    for i in range(20):                                       # 空手停在投入口 3 秒
+        g.step([HAND], 10 + i * 0.15)
+    assert not act.is_open and g.reason == "投入口有手，但手上沒看到東西"
+
+
+def test_held_mode_opens_for_held_item_after_dwell(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    g.step([HAND, CAN], 0); g.step([HAND, CAN], 0.3)
+    assert not act.is_open                                    # 手還沒停夠 0.6 秒
+    g.step([HAND, CAN], 0.6)
     assert act.is_open and g.reason == "開門：手上拿著東西"
     g.step([], 10)
+    assert not act.is_open
+
+
+def test_held_mode_tolerates_missed_item_frames(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    frames = [[HAND, CAN], [HAND], [HAND], [HAND, CAN], [HAND], [HAND]]   # 6 幀只認出 2 次
+    for i, dets in enumerate(frames):
+        g.step(dets, i * 0.15)
+    assert act.is_open
+
+
+def test_held_mode_wave_with_item_too_fast_does_not_open(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    g.step([HAND, CAN], 0); g.step([HAND, CAN], 0.15)        # 拿著東西快速晃過
+    g.step([], 0.3)
+    g.step([HAND, CAN], 1.0)                                  # 手離開過，重新計時
     assert not act.is_open
 
 
@@ -1043,14 +1073,16 @@ def test_held_mode_rejects_big_held_object_but_ignores_background(tmp_path):
     cfg, act, g = _held_gate(tmp_path)
     board = ("scene", 0.24, (0.0, 0.0, 1.0, 0.46))           # 白板被認成 sink → scene，忽略
     far_big = ("other", 0.6, (0.0, 0.0, 0.3, 0.45))           # 背景大物體，沒有被手拿著
-    g.step([HAND, board, far_big], 0); g.step([HAND, board, far_big], 0.3)
+    for t in (0, 0.3, 0.6):
+        g.step([HAND, board, far_big, CAN], t)
     assert act.is_open                                        # 背景不影響
     g.step([], 10)
     held_big = ("other", 0.3, (0.3, 0.0, 0.75, 0.45))         # 手上拿的東西佔投入口 >35%
     g.step([HAND, held_big], 20); g.step([HAND, held_big], 20.3)
     assert not act.is_open and g.reason == "拒收：手上的其他物品太大"
     held_small = ("other", 0.3, (0.38, 0.1, 0.45, 0.2))      # 手上的小東西（例如被認成手機）
-    g.step([HAND, held_small], 30); g.step([HAND, held_small], 30.3)
+    for t in (30, 30.3, 30.6):
+        g.step([HAND, held_small], t)
     assert act.is_open
 
 
@@ -1067,7 +1099,7 @@ def test_held_mode_respects_bin_full_lock(tmp_path):
     n = []
     act.reject = lambda: n.append(1)
     for t in (0, 0.3, 0.6, 0.9):
-        g.step([HAND], t)
+        g.step([HAND, CAN], t)
     assert not act.is_open and len(n) == 1
 
 
