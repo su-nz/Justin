@@ -112,6 +112,8 @@ class Cfg:
     held_need: int = max(1, int(_envf("GATE_HELD_NEED", 2)))        # 最近 held_window 幀裡至少幾幀看到手上的東西
     held_window: int = max(1, int(_envf("GATE_HELD_WINDOW", 8)))
     held_dwell_s: float = max(0.0, _envf("GATE_HELD_DWELL_S", 0.6))  # 手連續在投入口多久（晃過去通常不到 0.3 秒）
+    # #84：看到過大的東西後這麼多秒內不開門；同一次伸手（手沒離開投入口）也不開。漏認一幀不能讓門打開
+    big_hold_s: float = max(0.0, _envf("GATE_BIG_HOLD_S", 1.0))
     confirm_frames: int = 2         # 連續 N 幀一致才動作（Challenge 3：假警報）
     open_s: float = 4.0
     ground_period_s: float = 60.0
@@ -391,11 +393,19 @@ class OnnxDetector:
         self.cam_index = cam_index
         self.fails = 0              # 連續讀不到畫面的次數（#74）
         self.cap = cv2.VideoCapture(cam_index)
+        self._fresh_frames()
         if not self.cap.isOpened():
             raise SystemExit(f"打不開攝影機 {cam_index!r}：用 v4l2-ctl --list-devices 確認編號，再用 --camera 指定")
 
     REOPEN_AFTER = 20   # 連續這麼多次讀不到（約 2 秒）就重開攝影機：USB 斷線重連後舊的 handle 不會恢復（#74）
     fails = 0
+
+    def _fresh_frames(self) -> None:
+        """相機只留最新一張（#84）：預設會緩衝好幾張，推論比相機慢時讀到的是舊畫面，反應慢半拍。"""
+        try:
+            self.cap.set(self.cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception as e:            # 有些後端不支援，不影響辨識
+            log.debug("無法設定相機緩衝：%s", e)
 
     def reopen(self) -> bool:
         """重開失敗也不能讓閘門掛掉：記 log，下一輪再試。"""
@@ -405,6 +415,7 @@ class OnnxDetector:
             pass
         try:
             self.cap = self.cv2.VideoCapture(self.cam_index)
+            self._fresh_frames()
             ok = bool(self.cap.isOpened())
         except Exception as e:
             log.warning("重新開啟相機失敗：%s", e)
@@ -785,6 +796,8 @@ class Gate:
         self.held_streak = 0          # 連續幾幀「手拿著東西、沒有過大」（#78）
         self.held_seen: deque = deque()   # 手在投入口期間，每幀有沒有看到手上的東西（#82）
         self.held_big: list = []
+        self.big_seen_at = -1e9       # 最後一次看到過大物品的時間（#84）
+        self.big_veto = False
         self.open_until = 0.0
         self.last_reject = self.last_ground = -1e9
         self.next_ground = 0.0
@@ -1097,6 +1110,11 @@ class Gate:
                           or held_throw)
 
         self.reject_streak = self.reject_streak + 1 if big else 0
+        # #84：拒收要連續幾幀，開門卻只要一幀沒認出大東西就會開。剛看到過大的東西、或拿著它的手還沒離開，先不開
+        if big:
+            self.big_seen_at = now
+        self.big_veto = bool(now - self.big_seen_at < c.big_hold_s
+                             or (hand and self.hand_since is not None and self.hand_since <= self.big_seen_at))
         self.small_streak = self.small_streak + 1 if small and not big else 0
         lock = self.lock_reason()
 
@@ -1110,15 +1128,17 @@ class Gate:
             self.open_until = now + c.open_s
             self.reason = "強制開啟"
         elif self.reject_streak >= c.confirm_frames:
-            if self.act.is_open and not hand:
-                self.act.close()
+            if self.act.is_open:       # 開門後才認出太大（#84）：防夾手，手還在不關，手一離開就關，不等 open_s
+                self.open_until = min(self.open_until, now)
+                if not hand:
+                    self.act.close()
             if self.reject_streak == c.confirm_frames:  # 每次投入都要提示；冷卻只限制上傳
                 self.act.reject()
             if now - self.last_reject > c.reject_cooldown_s:
                 d = max(big, key=lambda x: x[1])
                 self.up.emit("bag_rejected", d[1], {"cls": d[0], "area_ratio": round(area_ratio(d[2], c.slot_roi), 2)})
                 self.last_reject = now
-        elif self.small_streak >= c.confirm_frames or hand_throw:
+        elif (self.small_streak >= c.confirm_frames or hand_throw) and not self.big_veto:
             if lock:  # 桶滿／被擋／強制鎖定：小垃圾也不開，市民由地圖 / LINE 導向下一個有空位的桶
                 if self.small_streak == c.confirm_frames or (hand_throw and not self.hand_rejected):
                     self.act.reject()
@@ -1169,6 +1189,8 @@ class Gate:
             return f"開啟中，{max(0, self.open_until - now):.0f} 秒後關門"
         if small or big:
             return "確認中…"
+        if self.big_veto and hand:
+            return "剛看到太大的東西，手離開前不開門"
         if hand and c.held_mode:
             if not any(self.held_seen):
                 return "投入口有手，但手上沒看到東西"
@@ -1288,8 +1310,8 @@ def main(argv=None):
                 processed += 1
             if act.is_open != was_open:
                 gate.last_action = ("open" if act.is_open else "close", time.time())
-            if not a.sim_dt:
-                time.sleep(1 / a.fps)
+            if not a.sim_dt:   # --fps 是上限：辨識本身花掉的時間要扣掉，不然每幀白等一整段（#84）
+                time.sleep(max(0.0, 1 / a.fps - (time.perf_counter() - t0)))
             attempts += 1
             if attempts == 20 and a.backend != "mock":
                 now = time.perf_counter()
