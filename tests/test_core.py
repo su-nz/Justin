@@ -279,13 +279,26 @@ def _fake_gpiozero(monkeypatch, pigpio_ok):
     class LED(Dev): pass
     class Buzzer(Dev): pass
 
+    class PWMOutputDevice(Dev):
+        def __init__(self, pin, **kw):
+            super().__init__(pin, **kw)
+            self.frequency, self.value, self.log = kw.get("frequency"), 0, []
+
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+            if k in ("frequency", "value") and hasattr(self, "log"):
+                self.log.append((k, v))
+
+        def off(self):
+            self.value = 0
+
     class PiGPIOFactory:
         def __init__(self):
             if not pigpio_ok:
                 raise OSError("failed to connect to localhost:8888")
 
     gz = types.ModuleType("gpiozero")
-    gz.AngularServo, gz.LED, gz.Buzzer = AngularServo, LED, Buzzer
+    gz.AngularServo, gz.LED, gz.Buzzer, gz.PWMOutputDevice = AngularServo, LED, Buzzer, PWMOutputDevice
     pins = types.ModuleType("gpiozero.pins")
     pig = types.ModuleType("gpiozero.pins.pigpio")
     pig.PiGPIOFactory = PiGPIOFactory
@@ -318,6 +331,62 @@ def test_actuators_fall_back_without_pigpiod(monkeypatch):
     assert made["AngularServo"][0].kw["pin_factory"] is None  # pigpiod 沒開也能跑，只是會抖
 
 
+def test_siren_alternates_tones_then_goes_quiet():
+    class Dev:
+        def __init__(self): self.log = []
+        def __setattr__(self, k, v):
+            object.__setattr__(self, k, v)
+            if k != "log": self.log.append((k, v))
+        def off(self): self.log.append(("off",))
+    dev = Dev()
+    siren = gate.Siren(dev, (2700, 4000), step_s=0.01)
+    siren.play(0.04)
+    siren._thread.join(1)
+    freqs = [v for k, *v in dev.log if k == "frequency"]
+    assert [f[0] for f in freqs] == [2700, 4000, 2700, 4000]
+    assert ("value", 0.5) in dev.log
+    assert dev.log[-1] == ("off",)
+
+
+def test_siren_restart_stops_previous_run():
+    class Dev:
+        frequency = value = None
+        offs = 0
+        def off(self): self.offs += 1
+    dev = Dev()
+    siren = gate.Siren(dev, (2700, 4000), step_s=0.5)
+    siren.play(10)
+    first = siren._thread
+    siren.play(10)              # 響的時候又拒收：舊的要先停，不能兩個執行緒一起推
+    assert not first.is_alive()
+    siren.stop()
+    assert siren._thread is None and dev.offs == 2
+
+
+def test_actuators_reject_plays_siren_on_passive_buzzer(monkeypatch):
+    made, _ = _fake_gpiozero(monkeypatch, pigpio_ok=True)
+    cfg = gate.Cfg()
+    cfg.buzzer_step_s, cfg.siren_s = 0.01, 0.04
+    act = gate.Actuators(cfg, dry=False)
+    pwm = made["PWMOutputDevice"][0]
+    assert pwm.pin == 25 and pwm.kw["frequency"] == 2700
+    assert "Buzzer" not in made
+    act.reject()
+    act.siren._thread.join(1)
+    assert [v for k, v in pwm.log if k == "frequency"] == [2700, 4000, 2700, 4000]
+    assert pwm.value == 0       # 響完會關掉
+
+
+def test_actuators_empty_tones_falls_back_to_active_buzzer(monkeypatch):
+    made, _ = _fake_gpiozero(monkeypatch, pigpio_ok=True)
+    cfg = gate.Cfg()
+    cfg.buzzer_tones = ()
+    act = gate.Actuators(cfg, dry=False)
+    assert made["Buzzer"][0].pin == 25 and "PWMOutputDevice" not in made
+    assert act.siren is None
+    act.reject()                # 主動蜂鳴器照舊 beep，不會出錯
+
+
 def test_mock_drive_runs_demo_scenario(monkeypatch):
     made, _ = _fake_gpiozero(monkeypatch, pigpio_ok=True)
     monkeypatch.setattr(gate.time, "sleep", lambda s: None)
@@ -325,7 +394,7 @@ def test_mock_drive_runs_demo_scenario(monkeypatch):
     gate.main(["--backend", "mock", "--scenario", scenario, "--offline", "--sim-dt", "30",
                "--drive", "--open-angle", "80"])
     servo = made["AngularServo"][0]
-    assert made["LED"] and made["Buzzer"]
+    assert made["LED"] and made["PWMOutputDevice"]
     assert 80 in servo.history          # 劇本裡的杯子讓實體擋板打開到 --open-angle
     assert servo.history[-1] == 0       # 結束時關閘
 

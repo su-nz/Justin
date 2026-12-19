@@ -133,6 +133,10 @@ class Cfg:
     led_green: int = 23
     led_red: int = 24
     buzzer_pin: int = 25
+    # 被動蜂鳴器用 PWM 推出兩個頻率交錯的警報聲（#86）；GATE_BUZZER_TONES 設成空字串＝主動蜂鳴器，改回直流嗶三聲
+    buzzer_tones: tuple = tuple(int(x) for x in os.environ.get("GATE_BUZZER_TONES", "2700,4000").replace(" ", "").split(",") if x)
+    buzzer_step_s: float = 0.4      # 每個頻率響多久
+    siren_s: float = max(0.0, _envf("GATE_SIREN_S", 2.4))  # 拒收時警報聲總長
     state_period_s: float = 3.0     # 多久向後端查一次桶子狀態（#55：原本 60 秒，桶滿／清空要等太久）
     # 感測被擋（fault）時也鎖閘門：不知道桶滿不滿，先不收（#55；#30 的可切換實作）
     lock_when_blocked: bool = os.environ.get("GATE_LOCK_BLOCKED", "1") != "0"
@@ -484,6 +488,41 @@ def servo_pin_factory():
         return None
 
 
+class Siren:
+    """被動蜂鳴器警報聲（#86）：在背景輪流響 tones 裡的頻率，每個 step_s 秒。
+    響的時候又觸發，就停掉舊的從頭響，不會疊兩個執行緒搶同一支腳。"""
+
+    def __init__(self, dev, tones: tuple, step_s: float):
+        self.dev, self.tones, self.step_s = dev, tones, step_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def play(self, duration_s: float) -> None:
+        with self._lock:
+            self.stop()
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._run, args=(duration_s, self._stop), daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        t, self._thread = self._thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.0)
+
+    def _run(self, duration_s: float, stop: threading.Event) -> None:
+        steps = max(1, round(duration_s / self.step_s))
+        try:
+            for i in range(steps):
+                self.dev.frequency = self.tones[i % len(self.tones)]
+                self.dev.value = 0.5   # 50% 方波最大聲
+                if stop.wait(self.step_s):
+                    break
+        finally:
+            self.dev.off()
+
+
 class Actuators:
     def __init__(self, cfg: Cfg, dry: bool):
         self.dry = dry
@@ -491,10 +530,15 @@ class Actuators:
         self.angle: float | None = None     # 最後一次命令的角度（#71）
         self._pulses = (cfg.servo_min_pulse, cfg.servo_max_pulse)
         if not dry:
-            from gpiozero import LED, Buzzer
+            from gpiozero import LED, Buzzer, PWMOutputDevice
             self.servo = self._make_servo()
             self.g, self.r = LED(cfg.led_green), LED(cfg.led_red)
-            self.buzzer = Buzzer(cfg.buzzer_pin)
+            if cfg.buzzer_tones:   # 被動蜂鳴器：直流只會「喀」一聲，要用方波推（#86）
+                self.buzzer = PWMOutputDevice(cfg.buzzer_pin, frequency=cfg.buzzer_tones[0])
+                self.siren: Siren | None = Siren(self.buzzer, cfg.buzzer_tones, cfg.buzzer_step_s)
+            else:                  # 主動蜂鳴器：通電就響
+                self.buzzer = Buzzer(cfg.buzzer_pin)
+                self.siren = None
         self.is_open = False
         self.last_reject_ts: float | None = None
         self._detach_timer: threading.Timer | None = None
@@ -562,12 +606,17 @@ class Actuators:
         self.last_reject_ts = time.time()
         if not self.dry:
             self.r.blink(on_time=0.2, off_time=0.2, n=8, background=True)
-            self.buzzer.beep(on_time=0.2, off_time=0.2, n=3, background=True)
+            if self.siren is not None:
+                self.siren.play(self.cfg.siren_s)
+            else:
+                self.buzzer.beep(on_time=0.2, off_time=0.2, n=3, background=True)
             write_gate_status(self.cfg.status_file, "reject")
 
     def shutdown(self):
         self.close(settle=False)  # 這裡自己等、自己 detach，不排計時器
         if not self.dry:
+            if self.siren is not None:
+                self.siren.stop()
             time.sleep(self.cfg.servo_settle_s)  # 保留關門訊號，讓擋板關到位再放掉
             self.servo.detach()
 
