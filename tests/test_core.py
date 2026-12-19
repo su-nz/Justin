@@ -382,9 +382,10 @@ def test_effective_fps_counts_only_processed_frames(monkeypatch, caplog):
     with caplog.at_level("INFO", logger="gate"):
         gate.main()
 
+    # 每幀睡「1/fps 扣掉辨識時間」（#84）：辨識 0.2 秒、--fps 5 → 不用再等
     assert "實際 0.0 FPS（有效影格 0/20" in caplog.text
-    assert "實際 1.7 FPS（有效影格 10/20" in caplog.text
-    assert "實際 2.5 FPS（有效影格 20/20" in caplog.text
+    assert "實際 2.5 FPS（有效影格 10/20" in caplog.text
+    assert "實際 5.0 FPS（有效影格 20/20" in caplog.text
 
 
 def test_shutdown_holds_close_signal_before_detach(monkeypatch):
@@ -1081,6 +1082,7 @@ def test_held_mode_rejects_big_held_object_but_ignores_background(tmp_path):
     g.step([HAND, held_big], 20); g.step([HAND, held_big], 20.3)
     assert not act.is_open and g.reason == "拒收：手上的其他物品太大"
     held_small = ("other", 0.3, (0.38, 0.1, 0.45, 0.2))      # 手上的小東西（例如被認成手機）
+    g.step([], 25)                                            # 手先離開（#84：同一次伸手看過大東西就不開）
     for t in (30, 30.3, 30.6):
         g.step([HAND, held_small], t)
     assert act.is_open
@@ -1109,3 +1111,57 @@ def test_held_mode_ignores_items_without_hand(tmp_path):
     for t in (0, 0.3, 0.6):
         g.step([shelf_bottle], t)
     assert not act.is_open
+
+
+# ----------------------------------------------------------------------------- #84 過大物品漏認一幀不開門
+BIG_HELD = ("other", 0.5, (0.3, 0.0, 0.75, 0.45))            # 手上拿的東西佔投入口 >35%
+
+
+def test_held_mode_missed_big_frames_do_not_open(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    g.step([HAND, BIG_HELD], 0); g.step([HAND, BIG_HELD], 0.25)
+    assert g.reason == "拒收：手上的其他物品太大"
+    for i in range(1, 9):                                     # 手沒離開，大東西被漏認成小東西／沒認出來 2 秒
+        g.step([HAND, CAN] if i % 2 else [HAND], 0.25 + i * 0.25)
+    assert not act.is_open and g.reason == "剛看到太大的東西，手離開前不開門"
+    g.step([], 3.0)                                           # 手離開、超過 big_hold_s 再拿小東西來
+    for t in (4.0, 4.3, 4.7):
+        g.step([HAND, CAN], t)
+    assert act.is_open
+
+
+def test_big_item_blocks_opening_for_hold_window(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    bag = ("garbage_bag", .9, (.37, .06, .63, .34))
+    cup = ("cup", .9, (.45, .1, .52, .2))
+    g.step([bag], 0); g.step([bag], 0.25)
+    g.step([cup], 0.5); g.step([cup], 0.75)                   # 1 秒內：袋子被漏認成杯子也不開
+    assert not act.is_open
+    g.step([cup], 1.5); g.step([cup], 1.75)
+    assert act.is_open
+
+
+def test_big_item_seen_after_opening_closes_when_hand_leaves(tmp_path):
+    cfg, act, g = _held_gate(tmp_path)
+    n = []
+    act.reject = lambda: n.append(1)
+    for t in (0, 0.3, 0.6):
+        g.step([HAND, CAN], t)
+    assert act.is_open
+    g.step([HAND, BIG_HELD], 0.9); g.step([HAND, BIG_HELD], 1.1)
+    assert act.is_open and len(n) == 1                        # 防夾：手還在不關，但要提示
+    g.step([HAND, CAN], 1.3)
+    assert act.is_open                                        # 不會因為又看到小東西延長開門
+    g.step([], 1.5)
+    assert not act.is_open                                    # 手一離開就關，不等 open_s（4 秒）
+
+
+def test_onnx_detector_keeps_only_latest_frame():
+    det = gate.OnnxDetector.__new__(gate.OnnxDetector)
+    calls = []
+    det.cv2 = SimpleNamespace(CAP_PROP_BUFFERSIZE=38)
+    det.cap = SimpleNamespace(set=lambda prop, v: calls.append((prop, v)))
+    det._fresh_frames()
+    assert calls == [(38, 1)]
+    det.cap = SimpleNamespace()                               # 後端不支援也不能讓閘門起不來
+    det._fresh_frames()
