@@ -141,6 +141,7 @@ class Cfg:
     # 感測被擋（fault）時也鎖閘門：不知道桶滿不滿，先不收（#55；#30 的可切換實作）
     lock_when_blocked: bool = os.environ.get("GATE_LOCK_BLOCKED", "1") != "0"
     policy_file: str = os.environ.get("GATE_POLICY_FILE", "/tmp/smartbin-gate-policy")
+    mute_file: str = os.environ.get("GATE_MUTE_FILE", "/tmp/smartbin-gate-mute")  # 蜂鳴器靜音（#87），換模式重開也保留
     spool: str = os.environ.get("GATE_SPOOL", "/var/lib/smartbin/spool.jsonl")
     # 擋板最新動作，給 node_pi.py 顯示在 LCD（#36）；空字串 = 不寫
     status_file: str = os.environ.get("GATE_STATUS_FILE", "/tmp/smartbin-gate.json")
@@ -540,6 +541,7 @@ class Actuators:
                 self.buzzer = Buzzer(cfg.buzzer_pin)
                 self.siren = None
         self.is_open = False
+        self.muted = False                  # 蜂鳴器靜音（#87）：拒收只亮紅燈
         self.last_reject_ts: float | None = None
         self._detach_timer: threading.Timer | None = None
         self.close()
@@ -606,11 +608,21 @@ class Actuators:
         self.last_reject_ts = time.time()
         if not self.dry:
             self.r.blink(on_time=0.2, off_time=0.2, n=8, background=True)
-            if self.siren is not None:
+            if self.muted:
+                pass
+            elif self.siren is not None:
                 self.siren.play(self.cfg.siren_s)
             else:
                 self.buzzer.beep(on_time=0.2, off_time=0.2, n=3, background=True)
             write_gate_status(self.cfg.status_file, "reject")
+
+    def set_muted(self, muted: bool) -> None:
+        self.muted = muted
+        if muted and not self.dry:   # 正在響也馬上停
+            if self.siren is not None:
+                self.siren.stop()
+            else:
+                self.buzzer.off()
 
     def shutdown(self):
         self.close(settle=False)  # 這裡自己等、自己 detach，不排計時器
@@ -857,6 +869,7 @@ class Gate:
         self.snapshot_until = 0.0
         self.snapshot_rate: float | None = None   # 實際上傳張數／秒（#67），SnapshotSender 更新
         self.policy = self._load_policy()   # auto | force_open | force_lock（#55）
+        self.act.muted = self._load_muted()  # 蜂鳴器靜音（#87）
         self.reason = "等待投入"             # 目前判斷原因，給調度台看
         if self.policy == "force_open":      # 換模式重開後立刻套用保留的策略
             self.act.open()
@@ -889,6 +902,12 @@ class Gate:
             return "auto"
         return p if p in self.POLICIES else "auto"
 
+    def _load_muted(self) -> bool:
+        try:
+            return Path(self.cfg.mute_file).read_text().strip() == "1"
+        except OSError:
+            return False
+
     def lock_reason(self) -> str | None:
         """目前不能收垃圾的原因；None = 可以收。"""
         if self.policy == "force_open":  # 強制開啟優先於所有鎖定
@@ -916,6 +935,7 @@ class Gate:
             "gate": {"open": bool(self.act.is_open), "bin_full_lock": bool(self.bin_full),
                      "bin_blocked": bool(self.bin_blocked), "lock_when_blocked": self.cfg.lock_when_blocked,
                      "policy": self.policy, "lock": self.lock_reason(), "reason": self.reason,
+                     "muted": bool(getattr(self.act, "muted", False)),
                      "last_reject_ts": getattr(self.act, "last_reject_ts", None),
                      "manual": self.manual_until > 0},
             "servo": {**servo_settings(self.cfg), "angle": getattr(self.act, "angle", None),
@@ -936,7 +956,7 @@ class Gate:
                 c = self.commands.get_nowait()
             except queue.Empty:
                 return
-            if c["cmd"] in ("gate_policy", "gate_mode", "snapshot", "gate_vision", "servo_config"):
+            if c["cmd"] in ("gate_policy", "gate_mute", "gate_mode", "snapshot", "gate_vision", "servo_config"):
                 ok, result = self.handle_command(c["cmd"], c.get("args") or {}, now)
             else:
                 ok, result = False, "閘門正在重新啟動，請再按一次"
@@ -983,7 +1003,16 @@ class Gate:
             return True, "已關門"
         if cmd == "gate_reject":
             self.act.reject()
-            return True, "已觸發紅燈與蜂鳴器"
+            return True, "已觸發紅燈（蜂鳴器靜音中）" if self.act.muted else "已觸發紅燈與蜂鳴器"
+        if cmd == "gate_mute":
+            muted = bool(args.get("on"))
+            self.act.set_muted(muted)
+            try:
+                Path(self.cfg.mute_file).write_text("1" if muted else "0")
+            except OSError as e:
+                log.warning("靜音設定寫不進檔案（重開後會恢復有聲）：%s", e)
+            log.info("BUZZER %s", "MUTED" if muted else "ON")
+            return True, "蜂鳴器已靜音，拒收只亮紅燈" if muted else "蜂鳴器已恢復聲音"
         if cmd == "snapshot":
             if args.get("on"):
                 if self.mode != "onnx":

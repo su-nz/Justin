@@ -697,6 +697,7 @@ def test_gate_snapshot_has_detections_but_no_image():
 def _policy_gate(tmp_path):
     cfg = gate.Cfg()
     cfg.policy_file = str(tmp_path / "policy")
+    cfg.mute_file = str(tmp_path / "mute")
     act = gate.Actuators(cfg, dry=True)
     return cfg, act, gate.Gate(cfg, act, gate.Uploader(cfg, offline=True))
 
@@ -761,6 +762,43 @@ def test_backend_accepts_gate_policy_command(tmp_path, monkeypatch):
         cl.post("/api/bins", headers=adm, json={"id": "A", "name": "A", "lat": 25.0, "lng": 121.5})
         assert cl.post("/api/bins/A/commands", headers=adm, json={"cmd": "gate_policy", "args": {"policy": "force_lock"}}).json()["target"] == "gate"
         assert cl.post("/api/bins/A/commands", headers=adm, json={"cmd": "gate_policy", "args": {"policy": "nope"}}).status_code == 422
+
+
+def test_gate_mute_silences_reject_and_persists(tmp_path):
+    cfg, act, g = _policy_gate(tmp_path)
+    assert g.snapshot()["gate"]["muted"] is False
+    ok, msg = g.handle_command("gate_mute", {"on": True}, 0)
+    assert ok and act.muted and "靜音" in msg
+    assert (tmp_path / "mute").read_text() == "1"
+    assert g.snapshot()["gate"]["muted"] is True
+    assert "靜音中" in g.handle_command("gate_reject", {}, 1)[1]
+    _, act2, _ = _policy_gate(tmp_path)               # 換模式重開後靜音保留
+    assert act2.muted
+    g.handle_command("gate_mute", {"on": False}, 2)
+    assert not act.muted and (tmp_path / "mute").read_text() == "0"
+
+
+def test_muted_actuators_skip_buzzer_and_stop_siren(monkeypatch):
+    made, _ = _fake_gpiozero(monkeypatch, pigpio_ok=True)
+    cfg = gate.Cfg()
+    cfg.buzzer_step_s, cfg.siren_s = 0.5, 10
+    act = gate.Actuators(cfg, dry=False)
+    pwm = made["PWMOutputDevice"][0]
+    act.reject()
+    assert act.siren._thread.is_alive()
+    act.set_muted(True)                 # 正在響也馬上停
+    assert act.siren._thread is None and pwm.value == 0
+    pwm.log.clear()
+    act.reject()
+    assert act.siren._thread is None and not pwm.log   # 靜音時拒收不碰蜂鳴器（紅燈照閃）
+
+
+def test_backend_accepts_gate_mute_command(tmp_path, monkeypatch):
+    cl, adm = _cmd_client(tmp_path, monkeypatch)
+    with cl:
+        cl.post("/api/bins", headers=adm, json={"id": "A", "name": "A", "lat": 25.0, "lng": 121.5})
+        r = cl.post("/api/bins/A/commands", headers=adm, json={"cmd": "gate_mute", "args": {"on": True, "x": 1}}).json()
+        assert r["target"] == "gate" and r["args"] == {"on": True}
 
 
 def test_gate_drains_pending_commands_on_exit(tmp_path):

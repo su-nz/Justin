@@ -91,7 +91,7 @@ class EventIn(BaseModel):
 
 
 # 遠端控制（#41）：指令 → 由哪支程式執行
-COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "snapshot": "gate", "gate_vision": "gate", "servo_angle": "gate", "servo_config": "gate",
+COMMANDS = {"gate_open": "gate", "gate_close": "gate", "gate_reject": "gate", "gate_mode": "gate", "gate_policy": "gate", "gate_mute": "gate", "snapshot": "gate", "gate_vision": "gate", "servo_angle": "gate", "servo_config": "gate",
             "lcd_text": "node", "measure_now": "node", "tare": "node"}
 GATE_MODES = {"mock", "camera"}
 GATE_POLICIES = {"auto", "force_open", "force_lock"}
@@ -393,7 +393,7 @@ def create_command(bin_id: str, body: CommandIn):
         if body.args.get("mode") not in GATE_MODES:
             raise HTTPException(422, f"mode must be one of {sorted(GATE_MODES)}")
         args = {"mode": body.args["mode"]}
-    elif body.cmd == "snapshot":
+    elif body.cmd in ("snapshot", "gate_mute"):
         args = {"on": bool(body.args.get("on"))}
     elif body.cmd == "gate_policy":
         if body.args.get("policy") not in GATE_POLICIES:

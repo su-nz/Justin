@@ -218,6 +218,8 @@
           <div class="row"><span>擋板</span>
             <button data-cmd="gate_open">開門</button><button data-cmd="gate_close" class="ghost">關門</button>
             <button data-cmd="gate_reject" class="warn">測試拒收</button></div>
+          <div class="row"><span>蜂鳴器</span>
+            <div class="seg" id="mute"><button data-cmd="gate_mute" data-on="0">🔔 有聲</button><button data-cmd="gate_mute" data-on="1">🔇 靜音</button></div></div>
           <div class="row"><span>馬達</span>
             <input type="range" id="sv-angle" min="0" max="180" step="1" value="0" aria-label="馬達角度">
             <b class="sv-val" id="sv-val">0°</b>
@@ -497,6 +499,7 @@ function renderStatus(st){
     const POL={auto:'自動',force_open:'強制開啟',force_lock:'強制鎖定'};
     t.push(tile(gt.lock?'bad':gt.policy==='force_open'?'warn':'ok','擋板',`${gt.open?'開啟':'關閉'}・${POL[gt.policy]||'自動'}`,
       [gt.lock?`🔒 ${esc(gt.lock)}`:'',gt.bin_blocked&&!gt.lock_when_blocked?'感測被擋（未設定鎖定）':'',
+       gt.muted?'🔇 蜂鳴器靜音':'',
        gt.last_reject_ts?`最後拒收 ${agoS(gt.last_reject_ts)}`:''].filter(Boolean).join('・')));
   }
   document.getElementById('tiles').innerHTML=t.join('');
@@ -506,6 +509,7 @@ function renderStatus(st){
     why.hidden=false; why.className='why'+(gt.lock?' lock':gt.open?' open':'');
     why.innerHTML=`<span>${gt.lock?'🔒':gt.open?'🟢':'⏸'}</span><span>閘門：<b>${esc(gt.reason||'-')}</b></span>`;
     document.querySelectorAll('#policy button').forEach(b=>b.classList.toggle('on',b.dataset.policy===(gt.policy||'auto')));
+    document.querySelectorAll('#mute button').forEach(b=>b.classList.toggle('on',b.dataset.on===(gt.muted?'1':'0')));
   }else{why.hidden=true}
   renderServo(gStale?null:g);
   renderVision(g);
@@ -689,7 +693,7 @@ $('sv-reset').onclick=async()=>{
 };
 
 // ---- 遠端控制（#41）
-const CMD={servo_angle:'馬達角度',servo_config:'馬達設定',gate_vision:'辨識範圍',snapshot:'即時照片',gate_policy:'閘門策略',gate_open:'開門',gate_close:'關門',gate_reject:'測試拒收',gate_mode:'切換模式',lcd_text:'LCD 文字',measure_now:'立即量測',tare:'秤重歸零'};
+const CMD={servo_angle:'馬達角度',servo_config:'馬達設定',gate_vision:'辨識範圍',snapshot:'即時照片',gate_policy:'閘門策略',gate_mute:'蜂鳴器',gate_open:'開門',gate_close:'關門',gate_reject:'測試拒收',gate_mode:'切換模式',lcd_text:'LCD 文字',measure_now:'立即量測',tare:'秤重歸零'};
 const CST={pending:['等待 Pi','#c98a00'],sent:['執行中','#2563eb'],done:['完成','#1f6f4a'],failed:['失敗','#c0392b'],expired:['逾時（Pi 沒回應）','#6b7280']};
 async function loadCommands(signal){
   if(!histBin) return;
@@ -697,7 +701,7 @@ async function loadCommands(signal){
   if(!r.ok||signal?.aborted) return;
   const cs=await r.json();
   document.getElementById('cmds').innerHTML=cs.map(c=>{const [t,col]=CST[c.status]||[c.status,'#999'];
-    const arg=c.cmd==='snapshot'?(c.args.on?'→開始':'→停止'):c.cmd==='gate_policy'?`→${{auto:'自動',force_open:'強制開啟',force_lock:'強制鎖定'}[c.args.policy]||''}`:c.cmd==='gate_mode'?(c.args.mode==='camera'?'→相機':'→劇本'):c.cmd==='lcd_text'?`「${esc(c.args.text)}」`:c.cmd==='gate_vision'&&c.args.reset?'→預設':c.cmd==='servo_angle'?`→${c.args.angle}°`:c.cmd==='servo_config'?(c.args.reset?'→預設':c.args.open_angle!=null?`→開門 ${c.args.open_angle}°`:c.args.close_angle!=null?`→關門 ${c.args.close_angle}°`:''):'';
+    const arg=c.cmd==='snapshot'?(c.args.on?'→開始':'→停止'):c.cmd==='gate_mute'?(c.args.on?'→靜音':'→有聲'):c.cmd==='gate_policy'?`→${{auto:'自動',force_open:'強制開啟',force_lock:'強制鎖定'}[c.args.policy]||''}`:c.cmd==='gate_mode'?(c.args.mode==='camera'?'→相機':'→劇本'):c.cmd==='lcd_text'?`「${esc(c.args.text)}」`:c.cmd==='gate_vision'&&c.args.reset?'→預設':c.cmd==='servo_angle'?`→${c.args.angle}°`:c.cmd==='servo_config'?(c.args.reset?'→預設':c.args.open_angle!=null?`→開門 ${c.args.open_angle}°`:c.args.close_angle!=null?`→關門 ${c.args.close_angle}°`:''):'';
     return `<div><span class="t">${new Date(c.created_at*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}</span>
       <b>${CMD[c.cmd]||esc(c.cmd)}${arg}</b><span class="st" style="color:${col}">${t}</span><span class="rs">${esc(c.result??'')}</span></div>`}).join('');
 }
@@ -707,6 +711,7 @@ document.getElementById('ctl').onclick=async e=>{
   const cmd=btn.dataset.cmd, args={};
   if(cmd==='gate_mode') args.mode=btn.dataset.mode;
   if(cmd==='gate_policy') args.policy=btn.dataset.policy;
+  if(cmd==='gate_mute') args.on=btn.dataset.on==='1';
   if(cmd==='lcd_text'){args.text=document.getElementById('lcd-text').value.trim(); if(!args.text){alert('請輸入文字');return}}
   if(cmd==='tare'&&!confirm('確定把目前的重量設為 0？秤上請只放空桶。')) return;
   btn.disabled=true;
